@@ -2,6 +2,10 @@
 
 ## [Não lançado]
 
+### Alterado
+
+- Em um terminal, mostra o swap existente, o tamanho recomendado pela RAM e o tamanho planejado antes de pedir confirmação para a troca. Sem terminal, a migração continua exigindo `--replace-existing`.
+
 ## [1.5.9] - 2026-11-26
 
 ### Adicionado

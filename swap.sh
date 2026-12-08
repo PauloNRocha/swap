@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-SCRIPT_VERSION=1.5.9
+SCRIPT_VERSION=1.6.0
 LOG_FILE="/var/log/swap_script.log"
 FSTAB="/etc/fstab"
 SYSCTL_FILE="/etc/sysctl.d/90-swap-script.conf"
@@ -61,8 +61,8 @@ exibir_ajuda() {
   cat <<EOF_HELP
 Uso: $0 [opções]
   --size <tamanho>     Define o tamanho (ex.: 2G, 512M).
-  --replace-existing  Autoriza migrar outros swaps registrados no /etc/fstab.
-                      Sem esta opção, swaps existentes fora do alvo são preservados.
+  --replace-existing  Autoriza migrar swaps do /etc/fstab sem pedir confirmação.
+                      Sem esta opção, a troca exige confirmação no terminal.
   --help              Exibe esta ajuda.
 EOF_HELP
 }
@@ -99,6 +99,13 @@ automatic_size() {
   elif (( ram <= 16384 )); then echo 8G
   else echo 16G
   fi
+}
+
+recommended_size() {
+  local ram_kb
+  ram_kb=$(awk '$1 == "MemTotal:" {print $2; exit}' "$MEMINFO") || return 1
+  [[ "$ram_kb" =~ ^[1-9][0-9]{0,12}$ ]] || return 1
+  automatic_size "$((ram_kb / 1024))"
 }
 
 same_device() {
@@ -180,6 +187,62 @@ is_block_device() {
 
 swap_signature() {
   [[ "$(blkid -p -s TYPE -o value -- "$1")" == swap ]]
+}
+
+swap_capacity() {
+  local path=$1 bytes index
+  if is_block_device "$path"; then
+    bytes=$(blockdev --getsize64 "$path" 2>/dev/null) || bytes=
+  else
+    bytes=$(stat -Lc %s -- "$path" 2>/dev/null) || bytes=
+  fi
+  if [[ "$bytes" =~ ^[1-9][0-9]{0,17}$ ]]; then
+    printf '%s\n' "$bytes"
+  elif index=$(active_index "$path"); then
+    printf '%s\n' "${active_sizes[index]}"
+  else
+    return 1
+  fi
+}
+
+display_size() {
+  if [[ -z "$1" ]]; then
+    printf '%s\n' 'tamanho indisponível'
+  else
+    LC_ALL=C numfmt --to=iec-i --suffix=B --format='%.2f' "$1" 2>/dev/null || printf '%s bytes\n' "$1"
+  fi
+}
+
+interactive_terminal() {
+  [[ -t 0 && -t 1 ]]
+}
+
+confirm_replacement() {
+  local recommended_bytes=$1 planned_bytes=$2 index path state bytes comparison answer
+  log_msg blue "Swaps existentes no fstab:"
+  for index in "${!foreign_fstab[@]}"; do
+    path=${foreign_fstab_devices[index]}
+    state=inativo
+    if active_index "$path" >/dev/null; then state=ativo; fi
+    bytes=$(swap_capacity "$path") || bytes=
+    comparison=
+    if [[ -n "$bytes" && -n "$recommended_bytes" && "${#foreign_fstab[@]}" == 1 ]]; then
+      if (( bytes < recommended_bytes )); then
+        comparison='; abaixo da referência'
+      elif (( bytes > recommended_bytes )); then
+        comparison='; acima da referência'
+      else
+        comparison='; igual à referência'
+      fi
+    fi
+    log_msg blue "  ${foreign_fstab[index]}: $(display_size "$bytes") ($state$comparison)"
+  done
+  log_msg blue "Tamanho de referência pela RAM: $(display_size "$recommended_bytes")."
+  log_msg blue "Alvo da troca: $target ($(display_size "$planned_bytes"))."
+  log_msg yellow "As entradas antigas serão substituídas no fstab; os arquivos e volumes fora do alvo não serão apagados."
+  printf 'Deseja substituir o swap existente? [s/N] '
+  IFS= read -r answer || return 1
+  [[ "${answer,,}" == s || "${answer,,}" == sim ]]
 }
 
 select_target() {
@@ -525,7 +588,8 @@ persist_tuning() {
 }
 
 main() {
-  local custom_size='' replace=false ram_kb size size_bytes allocated difference page_size index device options
+  local custom_size='' replace=false size='' size_bytes allocated difference page_size index device options
+  local ask_replace=false recommendation recommended_bytes planned_bytes snapshot planned_target_exists
   local fs_type target pool='' dataset='' target_exists original_fstab fstab_tmp='' fstab_backup=''
   local original_active='' original_priority='' work_dir='' staged_file='' fstab_changed=false
   local zvol_created=false zvol_guid='' file_installed=false installed_id=''
@@ -582,8 +646,11 @@ main() {
 
   if (( ${#old_devices[@]} + ${#foreign_fstab[@]} > 0 )); then
     if [[ "$replace" == false ]]; then
-      log_msg yellow "Swap existente preservado. Para migrar um swap do fstab, use --replace-existing após revisar a configuração."
-      return
+      if ! interactive_terminal; then
+        log_msg yellow "Swap existente preservado. Para migrar um swap do fstab sem terminal, use --replace-existing após revisar a configuração."
+        return 0
+      fi
+      ask_replace=true
     fi
     migration_guards
     for device in "${old_devices[@]}"; do
@@ -609,9 +676,7 @@ main() {
   fi
 
   if [[ -z "$custom_size" ]]; then
-    ram_kb=$(awk '$1 == "MemTotal:" {print $2; exit}' "$MEMINFO")
-    [[ "$ram_kb" =~ ^[1-9][0-9]{0,12}$ ]] || error_exit "Não foi possível detectar a RAM."
-    size=$(automatic_size "$((ram_kb / 1024))")
+    size=$(recommended_size) || error_exit "Não foi possível detectar a RAM."
     size_bytes=$(parse_size_to_bytes "$size")
   fi
 
@@ -639,6 +704,32 @@ main() {
     fi
   fi
   if [[ "$provision" == true ]]; then check_space; fi
+
+  if [[ "$ask_replace" == true ]]; then
+    recommendation=$size
+    if [[ -z "$recommendation" ]]; then recommendation=$(recommended_size) || recommendation=; fi
+    recommended_bytes=
+    if [[ -n "$recommendation" ]]; then recommended_bytes=$(parse_size_to_bytes "$recommendation"); fi
+    planned_bytes=$size_bytes
+    if [[ "$provision" == false ]]; then planned_bytes=$(swap_capacity "$target") || planned_bytes=; fi
+    planned_target_exists=$target_exists
+    snapshot=$(declare -p active_devices active_sizes active_priorities)
+    if ! confirm_replacement "$recommended_bytes" "$planned_bytes"; then
+      log_msg yellow "Troca cancelada. Swap existente preservado."
+      return 0
+    fi
+    [[ "$(read_fstab)" == "$original_fstab" ]] ||
+      error_exit "O fstab foi alterado durante a confirmação. Execute novamente."
+    read_active_swaps || error_exit "Não foi possível verificar os swaps após a confirmação."
+    [[ "$(declare -p active_devices active_sizes active_priorities)" == "$snapshot" ]] ||
+      error_exit "Os swaps ativos mudaram durante a confirmação. Execute novamente."
+    inspect_target
+    [[ "$target_exists" == "$planned_target_exists" ]] ||
+      error_exit "O alvo de swap mudou durante a confirmação. Execute novamente."
+    migration_guards
+    if [[ "$provision" == true ]]; then check_space; fi
+    replace=true
+  fi
 
   if [[ ! -L "$LOG_FILE" && ( ! -e "$LOG_FILE" || -f "$LOG_FILE" ) ]] &&
      touch -- "$LOG_FILE" 2>/dev/null; then
