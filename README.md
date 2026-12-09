@@ -32,7 +32,7 @@ O `swap.sh` provisiona swap com persistência no boot. Se encontrar swap em outr
 
 - Raiz em ext2, ext3, ext4 ou XFS: usa `/swapfile`. Se a raiz estiver em um LV, o arquivo ocupa espaço dentro do filesystem desse LV; o script não altera a estrutura do LVM.
 - Raiz em Btrfs: usa `/swapfile` com NOCOW e verifica se o arquivo atende às restrições de mapeamento do Btrfs.
-- Raiz em ZFS: usa `/dev/zvol/<pool>/swap`. Um volume existente só é reutilizado se tiver uma assinatura de swap válida; não é redimensionado pelo script.
+- Raiz em ZFS: pode usar `/dev/zvol/<pool>/swap` mediante autorização. O script não redimensiona nem recria um zvol de swap já ativo.
 
 Além da criação do swap, o script:
 
@@ -138,6 +138,24 @@ sudo ./swap.sh --replace-existing --size 4G
 ```
 
 O modo de migração não é um redimensionador de LVM. Ele recusa swaps ativos sem entrada correspondente no `fstab`, unidades independentes do systemd e configurações detectadas de hibernação ou swap criptografado. Nesses casos, planeje a troca manualmente.
+
+### Swap em ZFS
+
+Usar um zvol como swap no Linux pode travar o sistema sob pressão de memória, mesmo com os parâmetros recomendados. O ZFS pode precisar de memória para atender à gravação enquanto o kernel tenta liberar memória por meio do swap. Prefira uma partição de swap fora do ZFS. O script não cria essa partição automaticamente. [Documentação do OpenZFS](https://openzfs.github.io/openzfs-docs/Basic%20Concepts/Datasets/ZVOLs.html#swap-on-a-zvol)
+
+Antes de criar ou ativar o zvol de swap, o script mostra o aviso. No terminal, pede confirmação e a resposta padrão é não. Se houver migração interativa, o aviso faz parte da mesma confirmação. Sem terminal, ou para aceitar o risco sem pergunta, informe `--allow-zvol-swap`:
+
+```bash
+sudo ./swap.sh --allow-zvol-swap
+```
+
+Se a operação também substituir outro swap sem confirmação, use as duas opções:
+
+```bash
+sudo ./swap.sh --replace-existing --allow-zvol-swap
+```
+
+`--replace-existing` não aceita o risco do zvol por si só, e `--allow-zvol-swap` não autoriza substituir outro swap. Um zvol alvo já ativo não precisa de nova autorização para ser mantido.
 
 Ajuda:
 

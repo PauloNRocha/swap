@@ -263,7 +263,7 @@ set_foreign_file() {
 assert_old() { grep -qF "$lv " "$active" || fail "LV não está ativo"; }
 assert_no_file() { [[ ! -e "$SWAP_FILE" ]] || fail "arquivo de swap não deveria existir"; }
 assert_no_fstab_write() { cmp -s "$FSTAB" "$case_dir/original" || fail "fstab foi alterado"; }
-assert_no_swap_commands() { ! grep -Eq '^(on|off|fallocate|zfs destroy) ' "$trace" || fail "operação de swap inesperada"; }
+assert_no_swap_commands() { ! grep -Eq '^(on|off|fallocate|zfs (create|destroy)) ' "$trace" || fail "operação de swap inesperada"; }
 
 setup lvm-preservado
 set_lvs
@@ -770,6 +770,118 @@ run 0 --size 8M
 grep -qx 'vm.swappiness=99' "$SYSCTL_FILE" || fail "configuração do administrador foi sobrescrita"
 ! grep -q '^sysctl ' "$trace" || fail "arquivo do administrador não deve ser aplicado automaticamente"
 
+setup zfs-sem-autorizacao
+filesystem=zfs
+cp "$FSTAB" "$case_dir/original"
+printf 's\n' > "$case_dir/input"
+run 1 --size 8M
+grep -qF 'pressão de memória' "$case_dir/output" || fail "não informou o risco do zvol"
+grep -qF 'partição de swap fora do ZFS' "$case_dir/output" || fail "não recomendou a alternativa"
+grep -qF -- '--allow-zvol-swap' "$case_dir/output" || fail "não explicou a autorização sem terminal"
+! grep -qF '[s/N]' "$case_dir/output" || fail "pediu entrada sem terminal"
+[[ ! -e "$zvol" && ! -e "$SYSCTL_FILE" ]] || fail "alterou a configuração sem autorização"
+assert_no_swap_commands
+assert_no_fstab_write
+
+setup zfs-interativo-cancelado
+filesystem=zfs
+fixture_interactive=true
+printf '\n' > "$case_dir/input"
+cp "$FSTAB" "$case_dir/original"
+run 0 --size 8M
+grep -qF 'Deseja continuar com swap em zvol? [s/N]' "$case_dir/output" || fail "faltou a confirmação do risco"
+grep -qF 'Troca cancelada' "$case_dir/output" || fail "não confirmou o cancelamento"
+assert_no_swap_commands
+assert_no_fstab_write
+[[ ! -e "$zvol" && ! -e "$SYSCTL_FILE" ]] || fail "alterou a configuração após cancelar"
+
+setup zfs-interativo-confirmado
+filesystem=zfs
+fixture_interactive=true
+printf 's\n' > "$case_dir/input"
+run 0 --size 8M
+grep -qF 'Deseja continuar com swap em zvol? [s/N]' "$case_dir/output" || fail "criou sem pedir autorização"
+grep -qxF "$zvol 8384512 -2" "$active" || fail "não ativou o zvol autorizado"
+
+setup zfs-inativo-sem-autorizacao
+filesystem=zfs
+truncate -s 8M -- "$zvol"
+printf '%s none swap sw,pri=5 0 0\n' "$zvol" >> "$FSTAB"
+cp "$FSTAB" "$case_dir/original"
+run 1
+grep -qF 'criar ou ativar swap em zvol exige --allow-zvol-swap' "$case_dir/output" || fail "não bloqueou a reativação sem autorização"
+assert_no_swap_commands
+assert_no_fstab_write
+[[ -f "$zvol" && ! -e "$SYSCTL_FILE" ]] || fail "não preservou o zvol inativo"
+
+setup zfs-inativo-com-autorizacao
+filesystem=zfs
+truncate -s 8M -- "$zvol"
+printf '%s none swap sw,pri=5 0 0\n' "$zvol" >> "$FSTAB"
+cp "$FSTAB" "$case_dir/original"
+run 0 --allow-zvol-swap
+grep -qF 'pressão de memória' "$case_dir/output" || fail "não informou o risco na reativação"
+! grep -Eq '^zfs (create|destroy) ' "$trace" || fail "recriou o zvol existente"
+grep -qxF "$zvol 8384512 5" "$active" || fail "não reativou o zvol com a prioridade configurada"
+assert_no_fstab_write
+
+setup zfs-ativo-preservado-sem-consentimento
+filesystem=zfs
+truncate -s 8M -- "$zvol"
+printf '%s none swap sw,pri=5 0 0\n' "$zvol" >> "$FSTAB"
+printf '%s 8384512 5\n' "$zvol" > "$active"
+cp "$FSTAB" "$case_dir/original"
+fixture_interactive=true
+run 0
+! grep -Eq 'pressão de memória|\[s/N\]' "$case_dir/output" || fail "pediu autorização para manter zvol ativo"
+assert_no_swap_commands
+assert_no_fstab_write
+grep -qxF "$zvol 8384512 5" "$active" || fail "não preservou o zvol ativo"
+
+setup zfs-migracao-sem-autorizacao-do-zvol
+filesystem=zfs
+set_lvs
+cp "$FSTAB" "$case_dir/original"
+run 1 --replace-existing --size 8M
+grep -qF 'criar ou ativar swap em zvol exige --allow-zvol-swap' "$case_dir/output" || fail "tratou --replace-existing como autorização do risco"
+assert_no_swap_commands
+assert_no_fstab_write
+assert_old
+
+setup zfs-autorizacao-do-zvol-nao-autoriza-migracao
+filesystem=zfs
+set_lvs
+cp "$FSTAB" "$case_dir/original"
+run 0 --allow-zvol-swap --size 8M
+assert_no_swap_commands
+assert_no_fstab_write
+assert_old
+
+setup zfs-migracao-nao-interativa-autorizada
+filesystem=zfs
+set_lvs
+run 0 --replace-existing --allow-zvol-swap --size 8M
+grep -qF 'pressão de memória' "$case_dir/output" || fail "suprimiu o aviso na migração sem terminal"
+grep -qxF "$zvol 8384512 -2" "$active" || fail "não migrou para o zvol autorizado"
+! grep -qF "$lv " "$active" || fail "LV anterior continua ativo"
+
+for modo in interativo substituicao-explicita; do
+  setup "zfs-migracao-$modo"
+  filesystem=zfs
+  set_lvs
+  fixture_interactive=true
+  printf 's\n' > "$case_dir/input"
+  args=(--size 8M)
+  if [[ "$modo" == substituicao-explicita ]]; then args+=(--replace-existing); fi
+  run 0 "${args[@]}"
+  awk '/pressão de memória/ { avisa=1 } /\[s\/N\]/ { perguntas++; if (!avisa) cedo=1 }
+       END { exit(perguntas!=1 || cedo) }' "$case_dir/output" || fail "a migração deve perguntar uma vez, após o aviso"
+  grep -qxF "$zvol 8384512 -2" "$active" || fail "não migrou para o zvol após confirmação"
+  on_line=$(grep -n '^on ' "$trace" | cut -d: -f1)
+  off_line=$(grep -n '^off ' "$trace" | cut -d: -f1)
+  (( on_line < off_line )) || fail "desligou o LV antes de ativar o zvol"
+done
+
 setup zfs-colisao
 filesystem=zfs
 touch "$case_dir/collision"
@@ -779,13 +891,15 @@ run 1 --size 8M
 setup zfs-falha-no-create
 filesystem=zfs
 create_race=true
-run 1 --size 8M
+run 1 --size 8M --allow-zvol-swap
 [[ -e "$zvol" ]] || fail "removeu volume incerto"
 ! grep -q '^zfs destroy ' "$trace" || fail "tentou destruir volume não confirmado"
 
 setup zfs-cria-e-ativa
 filesystem=zfs
-run 0 --size 8M
+run 0 --size 8M --allow-zvol-swap
+grep -qF 'pressão de memória' "$case_dir/output" || fail "suprimiu o aviso após a autorização explícita"
+! grep -qF '[s/N]' "$case_dir/output" || fail "pediu entrada sem terminal"
 grep -qF "$zvol 8384512 " "$active" || fail "não ativou zvol"
 grep -qF "$zvol none swap" "$FSTAB" || fail "não persistiu zvol"
 
@@ -793,7 +907,7 @@ setup zfs-capacidade-ativa-menor
 filesystem=zfs
 cp "$FSTAB" "$case_dir/original"
 first_target_capacity=1044480
-run 1 --size 8M
+run 1 --size 8M --allow-zvol-swap
 grep -qF 'capacidade diferente da planejada' "$case_dir/output" || fail "não validou o tamanho ativo do zvol"
 grep -qxF "off $zvol" "$trace" || fail "não desativou o zvol criado"
 grep -qxF 'zfs destroy rpool/swap' "$trace" || fail "não limpou o zvol criado"
@@ -803,7 +917,7 @@ assert_no_fstab_write
 setup zfs-limpeza-so-do-zvol-novo
 filesystem=zfs
 fail_zvol_format=true
-run 1 --size 8M
+run 1 --size 8M --allow-zvol-swap
 grep -qx 'zfs destroy rpool/swap' "$trace" || fail "limpeza do volume próprio não ocorreu"
 [[ ! -e "$zvol" ]] || fail "zvol incompleto persistiu"
 
@@ -818,7 +932,7 @@ setup zfs-identidade-alterada
 filesystem=zfs
 fail_zvol_format=true
 change_guid=true
-run 1 --size 8M
+run 1 --size 8M --allow-zvol-swap
 [[ -e "$zvol" ]] || fail "removeu volume com identidade diferente"
 ! grep -q '^zfs destroy ' "$trace" || fail "tentou destruir volume com identidade diferente"
 

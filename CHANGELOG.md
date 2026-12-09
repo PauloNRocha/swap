@@ -2,6 +2,10 @@
 
 ## [Não lançado]
 
+### Alterado
+
+- Avisa sobre o risco de travamento sob pressão de memória antes de criar ou ativar swap em zvol. Exige confirmação no terminal ou a opção explícita `--allow-zvol-swap`; mantém o zvol alvo já ativo sem nova confirmação.
+
 ### Corrigido
 
 - Verifica a capacidade ativa ao criar, substituir ou redimensionar swap, inclusive sem confirmação interativa. Se ela divergir do plano além da tolerância do cabeçalho, interrompe a operação e aciona a recuperação.
