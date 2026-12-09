@@ -210,6 +210,13 @@ swap_size_matches() {
   (( requested - capacity >= 0 && requested - capacity <= tolerance ))
 }
 
+check_planned_capacity() {
+  local actual=$1 planned=$2 tolerance=$3
+  [[ -n "$planned" ]] || return 0
+  swap_size_matches "$actual" "$planned" "$tolerance" ||
+    error_exit "O swap ativo tem capacidade diferente da planejada ($actual bytes ativos; $planned bytes planejados). A operação foi interrompida."
+}
+
 size_relation() {
   if swap_size_matches "$1" "$2" "$3"; then
     printf '%s\n' 'igual à referência'
@@ -427,8 +434,7 @@ prepare_swapfile() {
 }
 
 create_zvol() {
-  local page_size
-  page_size=$(getconf PAGESIZE) || error_exit "Não foi possível obter o tamanho de página do kernel."
+  local page_size=$1
   zfs create -V "$size_bytes" -b "$page_size" \
     -o compression=zle -o logbias=throughput -o sync=always \
     -o primarycache=metadata -o secondarycache=none -o com.sun:auto-snapshot=false \
@@ -630,7 +636,8 @@ persist_tuning() {
 
 main() {
   local custom_size='' replace=false size='' size_bytes allocated page_size index device options
-  local interactive=false confirmation='' question recommendation recommended_bytes planned_bytes active_snapshot storage_snapshot current_snapshot
+  local interactive=false migrate=false confirmation='' question recommendation recommended_bytes
+  local planned_bytes='' planned_tolerance=0 active_snapshot storage_snapshot current_snapshot
   local assess_target=false size_tolerance=0 target_status
   local fs_type target pool='' dataset='' target_exists original_fstab fstab_tmp='' fstab_backup=''
   local original_active='' original_priority='' work_dir='' staged_file='' fstab_changed=false
@@ -687,6 +694,7 @@ main() {
   done
 
   if (( ${#old_devices[@]} + ${#foreign_fstab[@]} > 0 )); then
+    migrate=true
     if [[ "$replace" == false ]]; then
       if [[ "$interactive" == false ]]; then
         log_msg yellow "Swap existente preservado. Para migrar um swap do fstab sem terminal, use --replace-existing após revisar a configuração."
@@ -726,7 +734,7 @@ main() {
   if [[ -n "$custom_size" || ( "$interactive" == true && "$replace" == false && "$confirmation" != migrate ) ]]; then
     assess_target=true
   fi
-  if [[ "$confirmation" == migrate || ( "$target_exists" == true && "$assess_target" == true ) ]]; then
+  if [[ "$target_exists" == false || "$migrate" == true || "$assess_target" == true ]]; then
     page_size=$(getconf PAGESIZE) || error_exit "Não foi possível obter o tamanho de página do kernel."
     [[ "$page_size" =~ ^[1-9][0-9]{0,6}$ ]] || error_exit "Tamanho de página do kernel inválido."
   fi
@@ -763,7 +771,18 @@ main() {
       fi
     fi
   fi
-  if [[ "$provision" == true ]]; then check_space; fi
+  # A capacidade planejada independe do modo de confirmação.
+  if [[ "$provision" == true ]]; then
+    check_space
+    planned_bytes=$size_bytes
+    planned_tolerance=$page_size
+  elif [[ "$migrate" == true ]]; then
+    planned_bytes=$(swap_capacity "$target") || error_exit "Não foi possível verificar o tamanho do alvo."
+    if [[ -z "$original_active" ]]; then planned_tolerance=$page_size; fi
+  elif [[ -z "$original_active" && -n "$custom_size" ]]; then
+    planned_bytes=$size_bytes
+    planned_tolerance=$page_size
+  fi
 
   if [[ -n "$confirmation" ]]; then
     active_snapshot=$(declare -p active_devices active_sizes active_priorities)
@@ -771,10 +790,6 @@ main() {
     if [[ "$target_exists" == true && "$assess_target" == true ]]; then
       [[ "$(swap_capacity "$target")" == "$allocated" ]] ||
         error_exit "O tamanho do alvo mudou durante o planejamento. Execute novamente."
-    fi
-    planned_bytes=$size_bytes
-    if [[ "$provision" == false ]]; then
-      planned_bytes=$(swap_capacity "$target") || error_exit "Não foi possível verificar o tamanho do alvo."
     fi
     if [[ "$confirmation" == migrate ]]; then
       recommendation=$size
@@ -823,7 +838,7 @@ main() {
   prepare_fstab
 
   if [[ "$provision" == true && "$fs_type" == zfs ]]; then
-    create_zvol
+    create_zvol "$page_size"
   elif [[ "$provision" == true ]]; then
     prepare_swapfile
     if [[ "$target_exists" == true ]]; then
@@ -859,9 +874,7 @@ main() {
   if ! read_active_swaps || ! index=$(active_index "$target"); then
     error_exit "Não foi possível confirmar que o swap alvo está ativo."
   fi
-  if [[ -n "$confirmation" ]] && ! swap_size_matches "${active_sizes[index]}" "$planned_bytes" "$page_size"; then
-    error_exit "O swap ativo tem capacidade diferente da confirmada. A troca foi interrompida."
-  fi
+  check_planned_capacity "${active_sizes[index]}" "$planned_bytes" "$planned_tolerance"
   if [[ "$activation_started" == true ]]; then
     log_msg green "Ativação confirmada: $target."
   else
@@ -870,9 +883,10 @@ main() {
   for index in "${!old_devices[@]}"; do
     deactivate_old "${old_devices[index]}" "${old_priorities[index]}" "${old_options[index]}"
   done
-  if ! read_active_swaps || ! active_index "$target" >/dev/null || (( ${#active_devices[@]} != 1 )); then
+  if ! read_active_swaps || ! index=$(active_index "$target") || (( ${#active_devices[@]} != 1 )); then
     error_exit "O estado final dos swaps ativos não corresponde ao plano."
   fi
+  check_planned_capacity "${active_sizes[index]}" "$planned_bytes" "$planned_tolerance"
 
   [[ "$(read_fstab)" == "$original_fstab" ]] || error_exit "O fstab foi alterado durante a execução."
   if [[ -n "$fstab_tmp" ]]; then

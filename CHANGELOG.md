@@ -2,6 +2,10 @@
 
 ## [Não lançado]
 
+### Corrigido
+
+- Verifica a capacidade ativa ao criar, substituir ou redimensionar swap, inclusive sem confirmação interativa. Se ela divergir do plano além da tolerância do cabeçalho, interrompe a operação e aciona a recuperação.
+
 ## [1.6.0] - 2026-12-09
 
 ### Alterado

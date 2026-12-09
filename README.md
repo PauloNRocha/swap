@@ -153,7 +153,7 @@ Durante a execução, o script segue esta ordem:
 2. Identifica o backend, lê o `fstab` e lista os swaps ativos.
 3. Para swaps fora do alvo, verifica se a migração é permitida e só prossegue com confirmação no terminal ou `--replace-existing`.
 4. Reaproveita o alvo válido ou verifica o espaço e prepara uma nova área. Faz backup do `fstab` se houver mudança.
-5. Ativa e verifica o alvo. Na migração, desativa os swaps anteriores só depois dessa verificação.
+5. Ativa e verifica o alvo. Ao criar, redimensionar ou migrar swap, confere a capacidade ativa mesmo sem confirmação interativa. Na migração, só desativa os swaps anteriores depois dessa checagem.
 6. Atualiza o `fstab` e recarrega as unidades do systemd quando aplicável.
 7. Persiste e tenta aplicar os ajustes de memória virtual. Não solicita reinício.
 
@@ -211,6 +211,7 @@ Execute sem `sudo`. Os testes usam fixtures e comandos simulados. Não ativam sw
 
 ## Observações operacionais
 
+- Quando o tamanho planejado é o tamanho alocado, a capacidade útil pode ser até uma página do kernel menor. Se a diferença for maior ou a capacidade exceder o plano, o script interrompe a operação sem persistir a troca e tenta recuperar o estado anterior.
 - Em hosts com ZFS, o backend de swap é `zvol`; não é usado `swapfile`.
 - Durante uma migração, se algum swap antigo não puder ser reativado no rollback, o script preserva o novo para manter capacidade de swap. Nessa situação, revise `swapon --show`, o `fstab` e os caminhos informados no erro antes de repetir a operação ou reiniciar.
 - O fluxo foi pensado para operação individual no host. Para automação em lote, o ideal é complementar com uma camada de orquestração e validação externa.

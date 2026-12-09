@@ -40,10 +40,12 @@ setup() {
   trace=$case_dir/trace
   alloc=107374182400
   filesystem=ext4
+  kernel_page_size=4096
   fixture_interactive=false
   change_swap_on_recheck=false
   resize_target_on_recheck=false
   first_target_capacity=''
+  target_capacity_after_off=''
   fail_show=false
   fail_show_after_off=false
   fail_off=
@@ -90,7 +92,7 @@ blkid() {
 }
 lsblk() { echo lvm; if [[ "$fake_crypt" == true ]]; then echo crypt; fi; echo disk; }
 df() { printf 'Avail\n%s\n' "$alloc"; }
-getconf() { echo 4096; }
+getconf() { printf '%s\n' "$kernel_page_size"; }
 udevadm() { :; }
 sleep() { :; }
 
@@ -183,9 +185,10 @@ swapon() {
     bytes=1073737728
   else
     file_bytes=$(stat -c %s -- "$device") || return 99
-    bytes=$((file_bytes - 4096))
+    bytes=$((file_bytes - kernel_page_size))
   fi
-  if [[ "$device" == "$SWAP_FILE" && -n "$first_target_capacity" && ! -e "$case_dir/capacity-override-used" ]]; then
+  if [[ ( "$device" == "$SWAP_FILE" || "$device" == "$zvol" ) &&
+        -n "$first_target_capacity" && ! -e "$case_dir/capacity-override-used" ]]; then
     bytes=$first_target_capacity
     touch "$case_dir/capacity-override-used"
   fi
@@ -195,7 +198,14 @@ swapoff() {
   local device=${*: -1}
   printf 'off %s\n' "$device" >> "$trace"
   [[ "$device" != "$fail_off" ]] || return 2
-  awk -v target="$device" '$1 != target' "$active" > "$active.tmp"
+  local capacity=''
+  if [[ "$device" == "$lv" ]]; then capacity=$target_capacity_after_off; fi
+  awk -v removed="$device" -v swapfile="$SWAP_FILE" -v capacity="$capacity" '
+    $1 != removed {
+      if ($1 == swapfile && capacity != "") $2 = capacity
+      print
+    }
+  ' "$active" > "$active.tmp"
   command mv -- "$active.tmp" "$active"
 }
 sysctl() {
@@ -291,6 +301,35 @@ run 0
 grep -qF "$SWAP_FILE none swap sw 0 0" "$FSTAB" || fail "swap automático não persistido"
 grep -qF "$SWAP_FILE 6442446848 " "$active" || fail "swap automático não ativado"
 
+setup criacao-automatica-com-capacidade-menor
+cp "$FSTAB" "$case_dir/original"
+first_target_capacity=1044480
+run 1
+grep -qF 'capacidade diferente da planejada' "$case_dir/output" || fail "não diagnosticou divergência na primeira execução"
+grep -qF "off $SWAP_FILE" "$trace" || fail "não desativou o arquivo recém-criado"
+assert_no_file
+assert_no_fstab_write
+[[ ! -s "$active" && ! -e "$SYSCTL_FILE" ]] || fail "a criação incompleta foi mantida"
+
+setup criacao-explicita-com-capacidade-maior
+cp "$FSTAB" "$case_dir/original"
+first_target_capacity=8392704
+run 1 --size 8M
+grep -qF 'capacidade diferente da planejada' "$case_dir/output" || fail "aceitou capacidade maior que o plano"
+assert_no_file
+assert_no_fstab_write
+
+setup criacao-explicita-com-capacidade-exata
+first_target_capacity=8388608
+run 0 --size 8M
+grep -qF "$SWAP_FILE 8388608 " "$active" || fail "não aceitou a capacidade exata"
+grep -qF "$SWAP_FILE none swap" "$FSTAB" || fail "não persistiu o swap"
+
+setup criacao-com-pagina-de-64k
+kernel_page_size=65536
+run 0 --size 8M
+grep -qF "$SWAP_FILE 8323072 " "$active" || fail "não aceitou a diferença de uma página de 64 KiB"
+
 setup confirmacao-interativa-sim
 set_foreign_file
 fixture_interactive=true
@@ -380,7 +419,7 @@ first_target_capacity=1044480
 printf 's\n' > "$case_dir/input"
 cp "$FSTAB" "$case_dir/original"
 run 1 --size 8M
-grep -qF 'capacidade diferente da confirmada' "$case_dir/output" || fail "aceitou ativação menor que o plano"
+grep -qF 'capacidade diferente da planejada' "$case_dir/output" || fail "aceitou ativação menor que o plano"
 ! grep -qF "off $foreign_file" "$trace" || fail "desativou o swap anterior antes de validar a capacidade"
 grep -qF "$foreign_file 2147479552 " "$active" || fail "swap anterior não está ativo"
 assert_no_file
@@ -444,7 +483,7 @@ first_target_capacity=1044480
 cp "$FSTAB" "$case_dir/original"
 printf 's\n' > "$case_dir/input"
 run 1 --size 16M
-grep -qF 'capacidade diferente da confirmada' "$case_dir/output" || fail "aceitou capacidade diferente da proposta"
+grep -qF 'capacidade diferente da planejada' "$case_dir/output" || fail "aceitou capacidade diferente da proposta"
 grep -qF "$SWAP_FILE 8384512 5" "$active" || fail "não restaurou o arquivo original após capacidade inesperada"
 assert_no_fstab_write
 
@@ -505,6 +544,49 @@ if (( ${#backups[@]} != 1 )) || ! cmp -s "${backups[0]}" "$case_dir/original"; t
 fi
 [[ "$(command findmnt --fstab --tab-file "$FSTAB" --types swap --noheadings --output SOURCE)" == "$SWAP_FILE" ]] ||
   fail "findmnt não encontrou apenas o alvo no fstab gerado"
+
+setup migracao-explicita-com-capacidade-menor
+set_lvs
+cp "$FSTAB" "$case_dir/original"
+first_target_capacity=1044480
+run 1 --size 8M --replace-existing
+grep -qF 'capacidade diferente da planejada' "$case_dir/output" || fail "não diagnosticou divergência na migração explícita"
+! grep -qxF "off $lv" "$trace" || fail "desativou o LV antes de validar a capacidade"
+assert_old
+assert_no_file
+assert_no_fstab_write
+
+setup migracao-capacidade-muda-apos-desativacao
+set_lvs
+cp "$FSTAB" "$case_dir/original"
+target_capacity_after_off=1044480
+run 1 --size 8M --replace-existing
+grep -qF 'capacidade diferente da planejada' "$case_dir/output" || fail "não conferiu a capacidade no inventário final"
+grep -qxF "off $lv" "$trace" || fail "a simulação não chegou a desativar o LV"
+grep -qxF "$lv 1073737728 7" "$active" || fail "não restaurou o LV com sua prioridade"
+assert_no_file
+assert_no_fstab_write
+
+setup migracao-com-alvo-inativo-de-capacidade-menor
+set_existing_file
+set_lvs
+cp "$FSTAB" "$case_dir/original"
+first_target_capacity=1044480
+run 1 --replace-existing
+grep -qF 'capacidade diferente da planejada' "$case_dir/output" || fail "não validou o alvo reaproveitado"
+! grep -qxF "off $lv" "$trace" || fail "desativou o LV antigo"
+! grep -qF "$SWAP_FILE " "$active" || fail "o alvo antes inativo continuou ativo"
+[[ "$(stat -c %s -- "$SWAP_FILE")" == 8388608 ]] || fail "removeu ou alterou o alvo preexistente"
+assert_old
+assert_no_fstab_write
+
+setup migracao-reaproveita-capacidade-util-do-alvo-ativo
+set_existing_file
+set_lvs
+printf '%s 1044480 5\n' "$SWAP_FILE" >> "$active"
+run 0 --replace-existing
+! grep -q '^fallocate ' "$trace" || fail "recriou o alvo reaproveitado"
+[[ "$(cat -- "$active")" == "$SWAP_FILE 1044480 5" ]] || fail "alterou o tamanho útil do alvo"
 
 setup migracao-falha-ativacao
 set_lvs
@@ -606,10 +688,38 @@ alloc=0
 run 0
 assert_no_swap_commands
 
+setup reativacao-sem-tamanho-preserva-area-existente
+set_existing_file
+: > "$active"
+first_target_capacity=1044480
+run 0
+grep -qxF "$SWAP_FILE 1044480 5" "$active" || fail "não reaproveitou a área de swap existente"
+! grep -q '^fallocate ' "$trace" || fail "recriou sem solicitação de tamanho"
+
+setup reativacao-com-tamanho-explicito-e-capacidade-menor
+set_existing_file
+: > "$active"
+cp "$FSTAB" "$case_dir/original"
+first_target_capacity=1044480
+run 1 --size 8M
+grep -qF 'capacidade diferente da planejada' "$case_dir/output" || fail "não validou o tamanho explicitamente solicitado"
+[[ -f "$SWAP_FILE" && ! -s "$active" ]] || fail "não restaurou o estado inativo do alvo"
+assert_no_fstab_write
+
 setup swapfile-redimensionado
 set_existing_file
 run 0 --size 16M
 grep -qF "$SWAP_FILE 16773120 5" "$active" || fail "swap maior não foi ativado com prioridade original"
+
+setup swapfile-redimensionado-com-capacidade-menor
+set_existing_file
+cp "$FSTAB" "$case_dir/original"
+first_target_capacity=1044480
+run 1 --size 16M
+grep -qF 'capacidade diferente da planejada' "$case_dir/output" || fail "não detectou divergência no redimensionamento sem terminal"
+grep -qxF "$SWAP_FILE 8384512 5" "$active" || fail "não restaurou o swap anterior com sua prioridade"
+[[ "$(stat -c %s -- "$SWAP_FILE")" == 8388608 ]] || fail "não restaurou o arquivo de 8 MiB"
+assert_no_fstab_write
 
 setup swapfile-rollback
 set_existing_file
@@ -678,6 +788,17 @@ filesystem=zfs
 run 0 --size 8M
 grep -qF "$zvol 8384512 " "$active" || fail "não ativou zvol"
 grep -qF "$zvol none swap" "$FSTAB" || fail "não persistiu zvol"
+
+setup zfs-capacidade-ativa-menor
+filesystem=zfs
+cp "$FSTAB" "$case_dir/original"
+first_target_capacity=1044480
+run 1 --size 8M
+grep -qF 'capacidade diferente da planejada' "$case_dir/output" || fail "não validou o tamanho ativo do zvol"
+grep -qxF "off $zvol" "$trace" || fail "não desativou o zvol criado"
+grep -qxF 'zfs destroy rpool/swap' "$trace" || fail "não limpou o zvol criado"
+[[ ! -e "$zvol" && ! -s "$active" ]] || fail "o zvol incompleto foi mantido"
+assert_no_fstab_write
 
 setup zfs-limpeza-so-do-zvol-novo
 filesystem=zfs
