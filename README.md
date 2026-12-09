@@ -1,6 +1,6 @@
 # Provisionamento de SWAP para Debian e Ubuntu
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.6.0-blue.svg" alt="Versão">
+  <img src="https://img.shields.io/badge/version-1.6.1-blue.svg" alt="Versão">
   <img src="https://img.shields.io/badge/license-MIT-green.svg" alt="Licença">
   <img src="https://img.shields.io/badge/platform-Linux-lightgrey.svg" alt="Plataforma">
   <img src="https://img.shields.io/badge/shell-Bash-yellow.svg" alt="Shell">
@@ -131,7 +131,7 @@ findmnt --fstab --types swap --output SOURCE,OPTIONS
 sudo lvs -o vg_name,lv_name,lv_size,lv_attr  # Apenas se o host usa LVM
 ```
 
-Se a troca for intencional, execute em janela de manutenção. Use `--replace-existing` para autorizar sem pergunta, inclusive em automação. O exemplo abaixo troca um swap compatível do `fstab` por um alvo de `4 GiB` e **não apaga nem redimensiona o LV antigo**:
+Se a troca for intencional, execute em janela de manutenção. Use `--replace-existing` para autorizar a substituição sem pergunta. O exemplo abaixo troca um swap compatível do `fstab` por um arquivo de `4 GiB` e **não apaga nem redimensiona o LV antigo**. Se o alvo for um zvol, veja a autorização adicional em [Swap em ZFS](#swap-em-zfs).
 
 ```bash
 sudo ./swap.sh --replace-existing --size 4G
@@ -169,7 +169,7 @@ Durante a execução, o script segue esta ordem:
 
 1. Valida argumentos, privilégios e dependências e bloqueia execuções simultâneas.
 2. Identifica o backend, lê o `fstab` e lista os swaps ativos.
-3. Para swaps fora do alvo, verifica se a migração é permitida e só prossegue com confirmação no terminal ou `--replace-existing`.
+3. Verifica se a migração é permitida. Para trocar outro swap sem terminal, exige `--replace-existing`. Se a operação também criar, ativar ou deixar como único swap um zvol, exige ainda `--allow-zvol-swap` sem terminal.
 4. Reaproveita o alvo válido ou verifica o espaço e prepara uma nova área. Faz backup do `fstab` se houver mudança.
 5. Ativa e verifica o alvo. Ao criar, redimensionar ou migrar swap, confere a capacidade ativa mesmo sem confirmação interativa. Na migração, só desativa os swaps anteriores depois dessa checagem.
 6. Atualiza o `fstab` e recarrega as unidades do systemd quando aplicável.
