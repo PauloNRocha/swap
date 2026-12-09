@@ -243,6 +243,13 @@ set_lvs() {
     printf 'UUID=lv2 none swap sw,pri=8 0 0\n' >> "$FSTAB"
   fi
 }
+set_zvol_and_lv() {
+  filesystem=zfs
+  set_lvs
+  truncate -s 8M -- "$zvol"
+  printf '%s none swap sw,pri=5 0 0\n' "$zvol" >> "$FSTAB"
+  printf '%s 8384512 5\n' "$zvol" >> "$active"
+}
 set_existing_file() {
   truncate -s 8M -- "$SWAP_FILE"
   chmod 600 -- "$SWAP_FILE"
@@ -809,7 +816,7 @@ truncate -s 8M -- "$zvol"
 printf '%s none swap sw,pri=5 0 0\n' "$zvol" >> "$FSTAB"
 cp "$FSTAB" "$case_dir/original"
 run 1
-grep -qF 'criar ou ativar swap em zvol exige --allow-zvol-swap' "$case_dir/output" || fail "não bloqueou a reativação sem autorização"
+grep -qF 'swap em zvol exige --allow-zvol-swap' "$case_dir/output" || fail "não bloqueou a reativação sem autorização"
 assert_no_swap_commands
 assert_no_fstab_write
 [[ -f "$zvol" && ! -e "$SYSCTL_FILE" ]] || fail "não preservou o zvol inativo"
@@ -838,12 +845,67 @@ assert_no_swap_commands
 assert_no_fstab_write
 grep -qxF "$zvol 8384512 5" "$active" || fail "não preservou o zvol ativo"
 
+setup zfs-ativo-com-swap-convencional
+set_zvol_and_lv
+cp "$FSTAB" "$case_dir/original"
+fixture_interactive=true
+run 0
+awk '/pressão de memória/ { avisa=1 } /\[s\/N\]/ { perguntas++; if (!avisa) cedo=1 }
+     END { exit(perguntas!=1 || cedo) }' "$case_dir/output" || fail "ofereceu retirar o swap convencional sem avisar do risco"
+assert_no_swap_commands
+assert_no_fstab_write
+assert_old
+grep -qxF "$zvol 8384512 5" "$active" || fail "não preservou o zvol ativo após cancelar"
+
+setup zfs-ativo-migracao-confirmada
+set_zvol_and_lv
+zvol_inode=$(stat -c '%d:%i' -- "$zvol")
+fixture_interactive=true
+printf 's\n' > "$case_dir/input"
+run 0
+awk '/pressão de memória/ { avisa=1 } /\[s\/N\]/ { perguntas++; if (!avisa) cedo=1 }
+     END { exit(perguntas!=1 || cedo) }' "$case_dir/output" || fail "a migração deve perguntar uma vez, após o aviso"
+grep -qF 'o zvol será o único swap configurado' "$case_dir/output" || fail "não explicou a configuração resultante"
+grep -qxF "off $lv" "$trace" || fail "não retirou o swap externo após confirmação"
+! grep -Eq '^(on |zfs (create|destroy) )' "$trace" || fail "reativou ou recriou o zvol"
+[[ "$(stat -c '%d:%i' -- "$zvol")" == "$zvol_inode" ]] || fail "mudou a identidade do zvol"
+[[ "$(cat -- "$active")" == "$zvol 8384512 5" ]] || fail "não preservou somente o zvol com a mesma prioridade"
+! grep -qF 'UUID=lv none swap' "$FSTAB" || fail "manteve o swap convencional no fstab"
+grep -qxF "$zvol none swap sw,pri=5 0 0" "$FSTAB" || fail "alterou a configuração do zvol no fstab"
+
+setup zfs-ativo-migracao-sem-autorizacao
+set_zvol_and_lv
+cp "$FSTAB" "$case_dir/original"
+run 1 --replace-existing
+grep -qF 'swap em zvol exige --allow-zvol-swap' "$case_dir/output" || fail "tratou a migração como autorização do risco"
+assert_no_swap_commands
+assert_no_fstab_write
+assert_old
+grep -qxF "$zvol 8384512 5" "$active" || fail "não preservou o zvol"
+
+setup zfs-ativo-migracao-nao-interativa-autorizada
+set_zvol_and_lv
+run 0 --replace-existing --allow-zvol-swap
+grep -qF 'pressão de memória' "$case_dir/output" || fail "suprimiu o aviso após a autorização explícita"
+! grep -qF '[s/N]' "$case_dir/output" || fail "perguntou no modo não interativo"
+! grep -Eq '^(on |zfs (create|destroy) )' "$trace" || fail "reativou ou recriou o zvol"
+[[ "$(cat -- "$active")" == "$zvol 8384512 5" ]] || fail "não manteve apenas o zvol ativo"
+
+setup zfs-ativo-com-swap-convencional-inativo
+set_zvol_and_lv
+printf '%s 8384512 5\n' "$zvol" > "$active"
+cp "$FSTAB" "$case_dir/original"
+run 1 --replace-existing
+grep -qF 'swap em zvol exige --allow-zvol-swap' "$case_dir/output" || fail "removeu a alternativa persistente sem autorização"
+assert_no_swap_commands
+assert_no_fstab_write
+
 setup zfs-migracao-sem-autorizacao-do-zvol
 filesystem=zfs
 set_lvs
 cp "$FSTAB" "$case_dir/original"
 run 1 --replace-existing --size 8M
-grep -qF 'criar ou ativar swap em zvol exige --allow-zvol-swap' "$case_dir/output" || fail "tratou --replace-existing como autorização do risco"
+grep -qF 'swap em zvol exige --allow-zvol-swap' "$case_dir/output" || fail "tratou --replace-existing como autorização do risco"
 assert_no_swap_commands
 assert_no_fstab_write
 assert_old

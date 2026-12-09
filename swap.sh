@@ -63,7 +63,7 @@ Uso: $0 [opções]
   --size <tamanho>     Define o tamanho (ex.: 2G, 512M).
   --replace-existing  Autoriza migrar swaps do /etc/fstab sem confirmação.
                       Com --size, também autoriza redimensionar o alvo sem perguntar.
-  --allow-zvol-swap   Aceita o risco de criar ou ativar swap em zvol.
+  --allow-zvol-swap   Aceita o risco de criar, ativar ou migrar para swap em zvol.
                       Sem terminal, é exigido para essas operações.
   --help              Exibe esta ajuda.
 EOF_HELP
@@ -787,13 +787,16 @@ main() {
     planned_tolerance=$page_size
   fi
 
-  if [[ "$fs_type" == zfs && -z "$original_active" ]]; then
+  if [[ "$fs_type" == zfs && ( -z "$original_active" || "$migrate" == true ) ]]; then
     log_msg yellow "AVISO: swap em zvol pode travar o Linux sob pressão de memória, mesmo com as opções recomendadas."
     log_msg yellow "O ZFS pode precisar de memória para gravar no zvol enquanto o kernel tenta liberar memória usando o swap."
     log_msg yellow "Prefira uma partição de swap fora do ZFS."
+    if [[ "$migrate" == true ]]; then
+      log_msg yellow "Após a migração, o zvol será o único swap configurado."
+    fi
     if [[ "$allow_zvol_swap" == false ]]; then
       [[ "$interactive" == true ]] ||
-        error_exit "Sem terminal, criar ou ativar swap em zvol exige --allow-zvol-swap. Nenhum swap foi alterado."
+        error_exit "Sem terminal, criar, ativar ou migrar para swap em zvol exige --allow-zvol-swap. Nenhum swap foi alterado."
       if [[ -z "$confirmation" ]]; then confirmation=zvol; fi
     fi
   fi

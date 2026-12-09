@@ -143,7 +143,7 @@ O modo de migração não é um redimensionador de LVM. Ele recusa swaps ativos 
 
 Usar um zvol como swap no Linux pode travar o sistema sob pressão de memória, mesmo com os parâmetros recomendados. O ZFS pode precisar de memória para atender à gravação enquanto o kernel tenta liberar memória por meio do swap. Prefira uma partição de swap fora do ZFS. O script não cria essa partição automaticamente. [Documentação do OpenZFS](https://openzfs.github.io/openzfs-docs/Basic%20Concepts/Datasets/ZVOLs.html#swap-on-a-zvol)
 
-Antes de criar ou ativar o zvol de swap, o script mostra o aviso. No terminal, pede confirmação e a resposta padrão é não. Se houver migração interativa, o aviso faz parte da mesma confirmação. Sem terminal, ou para aceitar o risco sem pergunta, informe `--allow-zvol-swap`:
+O script mostra o aviso antes de criar ou ativar swap em zvol e antes de retirar outros swaps para deixar o zvol como único swap configurado, mesmo se ele já estiver ativo. No terminal, o aviso faz parte da confirmação da operação, cuja resposta padrão é não. Sem terminal, ou para aceitar o risco sem pergunta, informe `--allow-zvol-swap`:
 
 ```bash
 sudo ./swap.sh --allow-zvol-swap
@@ -155,7 +155,7 @@ Se a operação também substituir outro swap sem confirmação, use as duas op�
 sudo ./swap.sh --replace-existing --allow-zvol-swap
 ```
 
-`--replace-existing` não aceita o risco do zvol por si só, e `--allow-zvol-swap` não autoriza substituir outro swap. Um zvol alvo já ativo não precisa de nova autorização para ser mantido.
+`--replace-existing` não aceita o risco do zvol por si só, e `--allow-zvol-swap` não autoriza substituir outro swap. Manter um zvol alvo já ativo sem retirar outros swaps não exige nova autorização.
 
 Ajuda:
 
