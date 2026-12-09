@@ -1,6 +1,6 @@
 # Provisionamento de SWAP para Debian e Ubuntu
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.5.9-blue.svg" alt="Versão">
+  <img src="https://img.shields.io/badge/version-1.6.0-blue.svg" alt="Versão">
   <img src="https://img.shields.io/badge/license-MIT-green.svg" alt="Licença">
   <img src="https://img.shields.io/badge/platform-Linux-lightgrey.svg" alt="Plataforma">
   <img src="https://img.shields.io/badge/shell-Bash-yellow.svg" alt="Shell">
@@ -28,7 +28,7 @@ Script em Bash para provisionar e ajustar SWAP em hosts Debian e Ubuntu. O fluxo
 
 ## Visão geral
 
-O `swap.sh` provisiona swap com persistência no boot. Por padrão, preserva áreas de swap já existentes em outros dispositivos ou arquivos.
+O `swap.sh` provisiona swap com persistência no boot. Se encontrar swap em outro arquivo ou dispositivo, só o substitui com confirmação no terminal ou com a opção explícita `--replace-existing`. No terminal, também compara o tamanho do próprio `/swapfile` com o recomendado.
 
 - Raiz em ext2, ext3, ext4 ou XFS: usa `/swapfile`. Se a raiz estiver em um LV, o arquivo ocupa espaço dentro do filesystem desse LV; o script não altera a estrutura do LVM.
 - Raiz em Btrfs: usa `/swapfile` com NOCOW e verifica se o arquivo atende às restrições de mapeamento do Btrfs.
@@ -52,15 +52,15 @@ Além da criação do swap, o script:
 
 - Detecta a quantidade de RAM instalada.
 - Inventaria swaps ativos e persistentes antes de decidir o que fazer. Se o inventário falhar, não altera o swap.
-- Usa o tamanho automático para novas áreas de swap sem `--size`. Reaproveita o alvo existente por padrão.
+- Usa o tamanho automático sem `--size`. Mantém um `/swapfile` adequado e, no terminal, pede confirmação antes de redimensionar um arquivo que não esteja no tamanho recomendado.
 - Verifica espaço disponível apenas se precisar alocar um novo arquivo ou volume.
-- Com `--replace-existing`, migra swaps compatíveis registrados no `fstab`: confirma o novo swap antes de desativar os antigos e tenta reativá-los se a troca falhar.
+- Antes de migrar swaps compatíveis do `fstab`, mostra o estado e o tamanho das áreas existentes e pede confirmação no terminal. Uma vez autorizada a troca, confirma o novo swap antes de desativar os antigos e tenta reativá-los se algo falhar.
 - Persiste o alvo no `fstab` sem modificar a configuração de outras montagens e sem alterar as permissões existentes do arquivo.
 - Configura `vm.swappiness=10`, `vm.vfs_cache_pressure=50`, `vm.dirty_ratio=15` e `vm.dirty_background_ratio=5` no arquivo dedicado em `sysctl.d`, sem editar `/etc/sysctl.conf`.
 
 ## Lógica de tamanho automático
 
-Quando precisa criar swap e `--size` não é informado, o script calcula um tamanho com base na RAM total detectada no host. Se o alvo já existir, seu tamanho é preservado.
+Sem `--size`, o script calcula um tamanho com base na RAM total detectada no host. Se o `/swapfile` já existir, o terminal mostra se vale propor um redimensionamento. Sem terminal, o tamanho atual é preservado.
 
 A escolha não segue a regra antiga de "swap = 2x RAM", porque essa regra costuma gerar valores exagerados em servidores modernos. Em vez disso, o script usa faixas conservadoras: hosts com pouca RAM recebem proporcionalmente mais swap, enquanto hosts com mais RAM recebem um limite mais controlado.
 
@@ -114,7 +114,13 @@ sudo ./swap.sh --size 512M
 sudo ./swap.sh --size 2g
 ```
 
-Quando há um swap em LV, partição ou arquivo diferente do alvo, inclusive se estiver inativo mas constar no `fstab`, a execução normal não altera a configuração. `--size` por si só não autoriza a troca; ele pode redimensionar apenas o `/swapfile` que já for o alvo.
+Em um terminal, se o único swap for o próprio `/swapfile`, o script mostra a capacidade atual e o tamanho recomendado pela RAM (ou o solicitado com `--size`). Se forem equivalentes, mantém o arquivo sem perguntar. Se o tamanho atual for maior ou menor, mostra a mudança proposta e pede confirmação antes de redimensionar.
+
+Se houver outro swap compatível no `fstab` (por exemplo, `/swap.img`), o script mostra também qual alvo vai usar. Para swaps ativos, exibe a capacidade útil reportada pelo kernel; para inativos, exibe o tamanho alocado do arquivo ou volume.
+
+A confirmação é `[s/N]`: responda `s` ou `sim` para prosseguir. Pressionar **Enter**, responder `n` ou encerrar a entrada preserva a configuração.
+
+Sem terminal, `--size` permite redimensionar o próprio `/swapfile`, mas não autoriza substituir outro arquivo ou dispositivo. Use `--replace-existing` para autorizar essa substituição sem confirmação ou junto com `--size` para redimensionar sem pergunta no terminal.
 
 Para verificar antes de decidir, execute estes comandos de leitura:
 
@@ -125,7 +131,7 @@ findmnt --fstab --types swap --output SOURCE,OPTIONS
 sudo lvs -o vg_name,lv_name,lv_size,lv_attr  # Apenas se o host usa LVM
 ```
 
-Se a troca for intencional, execute em janela de manutenção. O exemplo abaixo troca um swap compatível do `fstab` por um alvo de `4 GiB` e **não apaga nem redimensiona o LV antigo**:
+Se a troca for intencional, execute em janela de manutenção. Use `--replace-existing` para autorizar sem pergunta, inclusive em automação. O exemplo abaixo troca um swap compatível do `fstab` por um alvo de `4 GiB` e **não apaga nem redimensiona o LV antigo**:
 
 ```bash
 sudo ./swap.sh --replace-existing --size 4G
@@ -145,7 +151,7 @@ Durante a execução, o script segue esta ordem:
 
 1. Valida argumentos, privilégios e dependências e bloqueia execuções simultâneas.
 2. Identifica o backend, lê o `fstab` e lista os swaps ativos.
-3. Preserva swaps fora do alvo, salvo quando uma migração explícita é solicitada e passa pelas verificações.
+3. Para swaps fora do alvo, verifica se a migração é permitida e só prossegue com confirmação no terminal ou `--replace-existing`.
 4. Reaproveita o alvo válido ou verifica o espaço e prepara uma nova área. Faz backup do `fstab` se houver mudança.
 5. Ativa e verifica o alvo. Na migração, desativa os swaps anteriores só depois dessa verificação.
 6. Atualiza o `fstab` e recarrega as unidades do systemd quando aplicável.
