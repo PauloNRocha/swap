@@ -42,6 +42,8 @@ setup() {
   filesystem=ext4
   fixture_interactive=false
   change_swap_on_recheck=false
+  resize_target_on_recheck=false
+  first_target_capacity=''
   fail_show=false
   fail_show_after_off=false
   fail_off=
@@ -71,6 +73,14 @@ interactive_terminal() { [[ "$fixture_interactive" == true ]]; }
 findmnt() { case "$*" in *FSTYPE) echo "$filesystem";; *SOURCE) echo 'rpool/ROOT/debian';; *) return 99;; esac; }
 findfs() { case "$1" in UUID=lv) echo "$lv";; UUID=lv2) echo "$lv2";; *) return 1;; esac; }
 is_block_device() { [[ "$1" == "$lv" || "$1" == "$lv2" || ( "$1" == "$zvol" && -f "$zvol" ) ]]; }
+blockdev() {
+  [[ "$1" == --getsize64 ]] || return 99
+  case "$2" in
+    "$lv"|"$lv2") echo 1073741824 ;;
+    "$zvol") stat -c %s -- "$zvol" ;;
+    *) return 99 ;;
+  esac
+}
 blkid() {
   local device=${*: -1}
   if [[ "$device" == "$lv" || "$device" == "$lv2" || "$device" == "$zvol" ]] ||
@@ -148,6 +158,9 @@ swapon() {
     if [[ "$change_swap_on_recheck" == true && "$(grep -c '^list$' "$trace")" == 2 ]]; then
       printf '%s 1073737728 8\n' "$lv2" >> "$active"
     fi
+    if [[ "$resize_target_on_recheck" == true && "$(grep -c '^list$' "$trace")" == 2 ]]; then
+      truncate -s 1M -- "$SWAP_FILE" || return 99
+    fi
     [[ "$fail_show" == false ]] || return 1
     if [[ "$fail_show_after_off" == true ]] && grep -q '^off ' "$trace"; then return 1; fi
     cat -- "$active" || return 1
@@ -171,6 +184,10 @@ swapon() {
   else
     file_bytes=$(stat -c %s -- "$device") || return 99
     bytes=$((file_bytes - 4096))
+  fi
+  if [[ "$device" == "$SWAP_FILE" && -n "$first_target_capacity" && ! -e "$case_dir/capacity-override-used" ]]; then
+    bytes=$first_target_capacity
+    touch "$case_dir/capacity-override-used"
   fi
   printf '%s %s %s\n' "$device" "$bytes" "$priority" >> "$active"
 }
@@ -279,7 +296,7 @@ set_foreign_file
 fixture_interactive=true
 printf 'SIM\n' > "$case_dir/input"
 run 0
-grep -qF "$foreign_file: 2.00GiB (ativo; abaixo da referência)" "$case_dir/output" || fail "não mostrou o tamanho atual"
+grep -qF "$foreign_file: 2.00GiB (ativo; capacidade útil; abaixo da referência)" "$case_dir/output" || fail "não mostrou o tamanho atual"
 grep -qF 'Tamanho de referência pela RAM: 3.00GiB.' "$case_dir/output" || fail "não mostrou a recomendação"
 grep -qF "$SWAP_FILE (3.00GiB)" "$case_dir/output" || fail "não mostrou o tamanho planejado"
 [[ "$(stat -c %s -- "$SWAP_FILE")" == 3221225472 ]] || fail "alocação diferente da confirmação"
@@ -300,7 +317,7 @@ for resposta in nao enter eof; do
   esac
   cp "$FSTAB" "$case_dir/original"
   run 0 --size 4G
-  grep -qF "$foreign_file: 2.00GiB (inativo; abaixo da referência)" "$case_dir/output" || fail "não mostrou o swap inativo"
+  grep -qF "$foreign_file: 2.00GiB (inativo; tamanho alocado; abaixo da referência)" "$case_dir/output" || fail "não mostrou o swap inativo"
   grep -qF 'Tamanho de referência pela RAM: 3.00GiB.' "$case_dir/output" || fail "não mostrou a referência"
   grep -qF "$SWAP_FILE (4.00GiB)" "$case_dir/output" || fail "não mostrou o tamanho solicitado"
   grep -qF 'Troca cancelada' "$case_dir/output" || fail "não confirmou o cancelamento"
@@ -331,6 +348,44 @@ assert_no_file
 assert_no_swap_commands
 assert_no_fstab_write
 
+setup confirmacao-com-alvo-inativo-redimensionado
+set_existing_file
+: > "$active"
+set_foreign_file
+fixture_interactive=true
+resize_target_on_recheck=true
+printf 's\n' > "$case_dir/input"
+cp "$FSTAB" "$case_dir/original"
+run 1
+grep -qF 'O arquivo ou volume de swap mudou durante a confirmação' "$case_dir/output" || fail "não detectou alteração de tamanho do alvo inativo"
+assert_no_swap_commands
+assert_no_fstab_write
+grep -qF "$foreign_file 2147479552 " "$active" || fail "desativou o swap antigo"
+
+setup confirmacao-com-capacidade-util
+set_foreign_file
+truncate -s 3G -- "$foreign_file"
+printf '%s 536866816 -2\n' "$foreign_file" > "$active"
+fixture_interactive=true
+printf 'n\n' > "$case_dir/input"
+run 0
+grep -qF "$foreign_file: 512.00MiB (ativo; capacidade útil; abaixo da referência)" "$case_dir/output" ||
+  fail "usou capacidade alocada em vez da capacidade ativa"
+assert_no_swap_commands
+
+setup confirmacao-com-capacidade-inesperada
+set_foreign_file
+fixture_interactive=true
+first_target_capacity=1044480
+printf 's\n' > "$case_dir/input"
+cp "$FSTAB" "$case_dir/original"
+run 1 --size 8M
+grep -qF 'capacidade diferente da confirmada' "$case_dir/output" || fail "aceitou ativação menor que o plano"
+! grep -qF "off $foreign_file" "$trace" || fail "desativou o swap anterior antes de validar a capacidade"
+grep -qF "$foreign_file 2147479552 " "$active" || fail "swap anterior não está ativo"
+assert_no_file
+assert_no_fstab_write
+
 setup confirmacao-bloqueada-por-hibernacao
 set_foreign_file
 fixture_interactive=true
@@ -341,6 +396,70 @@ grep -qF 'Hibernação configurada' "$case_dir/output" || fail "não mostrou o m
 ! grep -qF '[s/N]' "$case_dir/output" || fail "ofereceu uma troca proibida"
 assert_no_file
 assert_no_swap_commands
+
+setup tamanho-recomendado-ja-adequado
+set_existing_file
+truncate -s 3G -- "$SWAP_FILE"
+printf '%s 3221221376 5\n' "$SWAP_FILE" > "$active"
+fixture_interactive=true
+run 0
+grep -qF 'Tamanho adequado. O swap existente será mantido' "$case_dir/output" || fail "não explicou que o tamanho já é adequado"
+! grep -qF '[s/N]' "$case_dir/output" || fail "solicitou troca com tamanho adequado"
+assert_no_swap_commands
+
+setup redimensionamento-interativo-menor
+set_existing_file
+fixture_interactive=true
+printf 's\n' > "$case_dir/input"
+run 0
+grep -qF 'Deseja redimensionar o swap existente? [s/N]' "$case_dir/output" || fail "não pediu confirmação para aumentar"
+grep -qF "$SWAP_FILE 3221221376 5" "$active" || fail "não aumentou para a referência"
+
+setup redimensionamento-interativo-maior-cancelado
+set_existing_file
+truncate -s 4G -- "$SWAP_FILE"
+printf '%s 4294963200 5\n' "$SWAP_FILE" > "$active"
+fixture_interactive=true
+cp "$FSTAB" "$case_dir/original"
+run 0
+grep -qF "Redimensionamento de $SWAP_FILE: 4.00GiB para 3.00GiB." "$case_dir/output" || fail "não mostrou a redução antes de perguntar"
+grep -qF 'Troca cancelada' "$case_dir/output" || fail "não informou o cancelamento"
+[[ ! -e "$SYSCTL_FILE" ]] || fail "o cancelamento alterou sysctl"
+assert_no_swap_commands
+assert_no_fstab_write
+
+setup redimensionamento-interativo-tamanho-explicito
+set_existing_file
+fixture_interactive=true
+printf 's\n' > "$case_dir/input"
+run 0 --size 16M
+grep -qF 'Tamanho solicitado: 16.00MiB.' "$case_dir/output" || fail "não mostrou o tamanho explícito"
+grep -qF 'Deseja redimensionar o swap existente? [s/N]' "$case_dir/output" || fail "não pediu confirmação para o tamanho explícito"
+grep -qF "$SWAP_FILE 16773120 5" "$active" || fail "não aplicou o tamanho explícito"
+
+setup redimensionamento-interativo-capacidade-inesperada
+set_existing_file
+fixture_interactive=true
+first_target_capacity=1044480
+cp "$FSTAB" "$case_dir/original"
+printf 's\n' > "$case_dir/input"
+run 1 --size 16M
+grep -qF 'capacidade diferente da confirmada' "$case_dir/output" || fail "aceitou capacidade diferente da proposta"
+grep -qF "$SWAP_FILE 8384512 5" "$active" || fail "não restaurou o arquivo original após capacidade inesperada"
+assert_no_fstab_write
+
+setup confirmacao-sinalizador-sem-tamanho-preserva-alvo
+set_existing_file
+fixture_interactive=true
+run 0 --replace-existing
+assert_no_swap_commands
+
+setup redimensionamento-interativo-autorizado-por-sinalizador
+set_existing_file
+fixture_interactive=true
+run 0 --replace-existing --size 16M
+! grep -qF '[s/N]' "$case_dir/output" || fail "pediu confirmação apesar da opção explícita"
+grep -qF "$SWAP_FILE 16773120 5" "$active" || fail "não aplicou o tamanho explícito"
 
 setup noauto-arquivo-ausente
 printf '%s none swap sw,noauto 0 0\n' "$SWAP_FILE" >> "$FSTAB"

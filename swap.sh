@@ -61,8 +61,8 @@ exibir_ajuda() {
   cat <<EOF_HELP
 Uso: $0 [opções]
   --size <tamanho>     Define o tamanho (ex.: 2G, 512M).
-  --replace-existing  Autoriza migrar swaps do /etc/fstab sem pedir confirmação.
-                      Sem esta opção, a troca exige confirmação no terminal.
+  --replace-existing  Autoriza migrar swaps do /etc/fstab sem confirmação.
+                      Com --size, também autoriza redimensionar o alvo sem perguntar.
   --help              Exibe esta ajuda.
 EOF_HELP
 }
@@ -191,18 +191,57 @@ swap_signature() {
 
 swap_capacity() {
   local path=$1 bytes index
-  if is_block_device "$path"; then
-    bytes=$(blockdev --getsize64 "$path" 2>/dev/null) || bytes=
-  else
-    bytes=$(stat -Lc %s -- "$path" 2>/dev/null) || bytes=
-  fi
-  if [[ "$bytes" =~ ^[1-9][0-9]{0,17}$ ]]; then
-    printf '%s\n' "$bytes"
-  elif index=$(active_index "$path"); then
+  if index=$(active_index "$path"); then
     printf '%s\n' "${active_sizes[index]}"
-  else
-    return 1
+    return 0
   fi
+  if is_block_device "$path"; then
+    bytes=$(blockdev --getsize64 "$path" 2>/dev/null) || return 1
+  else
+    bytes=$(stat -Lc %s -- "$path" 2>/dev/null) || return 1
+  fi
+  [[ "$bytes" =~ ^[1-9][0-9]{0,17}$ ]] || return 1
+  printf '%s\n' "$bytes"
+}
+
+# Uma página a menos é normal quando o kernel informa a capacidade utilizável.
+swap_size_matches() {
+  local capacity=$1 requested=$2 tolerance=$3
+  (( requested - capacity >= 0 && requested - capacity <= tolerance ))
+}
+
+size_relation() {
+  if swap_size_matches "$1" "$2" "$3"; then
+    printf '%s\n' 'igual à referência'
+  elif (( $1 < $2 )); then
+    printf '%s\n' 'abaixo da referência'
+  else
+    printf '%s\n' 'acima da referência'
+  fi
+}
+
+swap_identity() {
+  local path=$1 metadata bytes
+  metadata=$(stat -Lc '%d:%i:%r:%s:%y:%z' -- "$path") || return 1
+  bytes=$(swap_capacity "$path") || return 1
+  printf '%s %s\n' "$metadata" "$bytes"
+}
+
+swap_plan_snapshot() {
+  local index path identity
+  printf 'alvo existente: %s\n' "$target_exists"
+  if [[ "$target_exists" == true ]]; then
+    swap_identity "$target" || return 1
+    if [[ "$fs_type" == zfs ]]; then
+      zfs get -Hp -o value guid "$dataset" || return 1
+    fi
+  fi
+  for index in "${!foreign_fstab[@]}"; do
+    path=$(resolve_source "${foreign_fstab[index]}") || return 1
+    same_device "$path" "${foreign_fstab_devices[index]}" || return 1
+    identity=$(swap_identity "$path") || return 1
+    printf '%q %s\n' "$path" "$identity"
+  done
 }
 
 display_size() {
@@ -217,30 +256,32 @@ interactive_terminal() {
   [[ -t 0 && -t 1 ]]
 }
 
-confirm_replacement() {
-  local recommended_bytes=$1 planned_bytes=$2 index path state bytes comparison answer
+show_swap_replacement() {
+  local recommended_bytes=$1 planned_bytes=$2 index path state bytes comparison tolerance
   log_msg blue "Swaps existentes no fstab:"
   for index in "${!foreign_fstab[@]}"; do
     path=${foreign_fstab_devices[index]}
-    state=inativo
-    if active_index "$path" >/dev/null; then state=ativo; fi
+    state='inativo; tamanho alocado'
+    tolerance=0
+    if active_index "$path" >/dev/null; then
+      state='ativo; capacidade útil'
+      tolerance=$page_size
+    fi
     bytes=$(swap_capacity "$path") || bytes=
     comparison=
     if [[ -n "$bytes" && -n "$recommended_bytes" && "${#foreign_fstab[@]}" == 1 ]]; then
-      if (( bytes < recommended_bytes )); then
-        comparison='; abaixo da referência'
-      elif (( bytes > recommended_bytes )); then
-        comparison='; acima da referência'
-      else
-        comparison='; igual à referência'
-      fi
+      comparison="; $(size_relation "$bytes" "$recommended_bytes" "$tolerance")"
     fi
     log_msg blue "  ${foreign_fstab[index]}: $(display_size "$bytes") ($state$comparison)"
   done
   log_msg blue "Tamanho de referência pela RAM: $(display_size "$recommended_bytes")."
   log_msg blue "Alvo da troca: $target ($(display_size "$planned_bytes"))."
   log_msg yellow "As entradas antigas serão substituídas no fstab; os arquivos e volumes fora do alvo não serão apagados."
-  printf 'Deseja substituir o swap existente? [s/N] '
+}
+
+confirm_change() {
+  local answer
+  printf '%s [s/N] ' "$1"
   IFS= read -r answer || return 1
   [[ "${answer,,}" == s || "${answer,,}" == sim ]]
 }
@@ -588,8 +629,9 @@ persist_tuning() {
 }
 
 main() {
-  local custom_size='' replace=false size='' size_bytes allocated difference page_size index device options
-  local ask_replace=false recommendation recommended_bytes planned_bytes snapshot planned_target_exists
+  local custom_size='' replace=false size='' size_bytes allocated page_size index device options
+  local interactive=false confirmation='' question recommendation recommended_bytes planned_bytes active_snapshot storage_snapshot current_snapshot
+  local assess_target=false size_tolerance=0 target_status
   local fs_type target pool='' dataset='' target_exists original_fstab fstab_tmp='' fstab_backup=''
   local original_active='' original_priority='' work_dir='' staged_file='' fstab_changed=false
   local zvol_created=false zvol_guid='' file_installed=false installed_id=''
@@ -626,6 +668,7 @@ main() {
   else
     log_msg green "Script de configuração de SWAP versão $SCRIPT_VERSION"
   fi
+  if interactive_terminal; then interactive=true; fi
 
   select_target
   [[ -f "$FSTAB" && ! -L "$FSTAB" ]] || error_exit "O fstab deve ser um arquivo regular, sem link simbólico."
@@ -637,7 +680,6 @@ main() {
     if same_device "$device" "$target"; then
       original_active=$device
       original_priority=${active_priorities[index]}
-      allocated=${active_sizes[index]}
     else
       old_devices+=("$device")
       old_priorities+=("${active_priorities[index]}")
@@ -646,11 +688,11 @@ main() {
 
   if (( ${#old_devices[@]} + ${#foreign_fstab[@]} > 0 )); then
     if [[ "$replace" == false ]]; then
-      if ! interactive_terminal; then
+      if [[ "$interactive" == false ]]; then
         log_msg yellow "Swap existente preservado. Para migrar um swap do fstab sem terminal, use --replace-existing após revisar a configuração."
         return 0
       fi
-      ask_replace=true
+      confirmation=migrate
     fi
     migration_guards
     for device in "${old_devices[@]}"; do
@@ -681,54 +723,89 @@ main() {
   fi
 
   local provision=true
+  if [[ -n "$custom_size" || ( "$interactive" == true && "$replace" == false && "$confirmation" != migrate ) ]]; then
+    assess_target=true
+  fi
+  if [[ "$confirmation" == migrate || ( "$target_exists" == true && "$assess_target" == true ) ]]; then
+    page_size=$(getconf PAGESIZE) || error_exit "Não foi possível obter o tamanho de página do kernel."
+    [[ "$page_size" =~ ^[1-9][0-9]{0,6}$ ]] || error_exit "Tamanho de página do kernel inválido."
+  fi
   if [[ "$target_exists" == true ]]; then
     provision=false
-    if [[ -n "$custom_size" ]]; then
-      if [[ -z "$original_active" ]]; then
-        if [[ "$fs_type" == zfs ]]; then
-          allocated=$(zfs get -Hp -o value volsize "$dataset") || error_exit "Falha ao consultar o tamanho do zvol."
+    if [[ "$assess_target" == true ]]; then
+      allocated=$(swap_capacity "$target") || error_exit "Não foi possível consultar o tamanho do swap existente."
+      target_status='inativo; tamanho alocado'
+      if [[ -n "$original_active" ]]; then
+        target_status='ativo; capacidade útil'
+        size_tolerance=$page_size
+      fi
+      if [[ "$interactive" == true && "$confirmation" != migrate ]]; then
+        log_msg blue "Swap atual em $target: $(display_size "$allocated") ($target_status)."
+        if [[ -z "$custom_size" ]]; then
+          log_msg blue "Tamanho de referência pela RAM: $(display_size "$size_bytes")."
         else
-          allocated=$(stat -c %s -- "$target") || error_exit "Falha ao consultar o tamanho do arquivo."
+          log_msg blue "Tamanho solicitado: $(display_size "$size_bytes")."
         fi
       fi
-      [[ "$allocated" =~ ^[1-9][0-9]{0,17}$ ]] || error_exit "Tamanho do swap existente inválido."
-      difference=$((size_bytes - allocated))
-      # Somente a diferença de até uma página do kernel é metadado do swap.
-      page_size=$(getconf PAGESIZE) || error_exit "Não foi possível obter o tamanho de página do kernel."
-      [[ "$page_size" =~ ^[1-9][0-9]{0,6}$ ]] || error_exit "Tamanho de página do kernel inválido."
-      if (( difference > page_size || difference < 0 )); then
-        [[ "$fs_type" != zfs ]] || error_exit "O zvol existente não será redimensionado automaticamente: $dataset."
+      if swap_size_matches "$allocated" "$size_bytes" "$size_tolerance"; then
+        if [[ "$interactive" == true && "$confirmation" != migrate ]]; then
+          log_msg green "Tamanho adequado. O swap existente será mantido sem redimensionar."
+        fi
+      elif [[ "$fs_type" == zfs ]]; then
+        [[ -z "$custom_size" ]] || error_exit "O zvol existente não será redimensionado automaticamente: $dataset."
+        log_msg yellow "O zvol existente será mantido. O script não redimensiona zvols."
+      else
         migration_guards
         provision=true
+        if [[ "$interactive" == true && "$replace" == false && -z "$confirmation" ]]; then
+          confirmation=resize
+        fi
       fi
     fi
   fi
   if [[ "$provision" == true ]]; then check_space; fi
 
-  if [[ "$ask_replace" == true ]]; then
-    recommendation=$size
-    if [[ -z "$recommendation" ]]; then recommendation=$(recommended_size) || recommendation=; fi
-    recommended_bytes=
-    if [[ -n "$recommendation" ]]; then recommended_bytes=$(parse_size_to_bytes "$recommendation"); fi
+  if [[ -n "$confirmation" ]]; then
+    active_snapshot=$(declare -p active_devices active_sizes active_priorities)
+    storage_snapshot=$(swap_plan_snapshot) || error_exit "Não foi possível verificar os arquivos ou volumes da troca."
+    if [[ "$target_exists" == true && "$assess_target" == true ]]; then
+      [[ "$(swap_capacity "$target")" == "$allocated" ]] ||
+        error_exit "O tamanho do alvo mudou durante o planejamento. Execute novamente."
+    fi
     planned_bytes=$size_bytes
-    if [[ "$provision" == false ]]; then planned_bytes=$(swap_capacity "$target") || planned_bytes=; fi
-    planned_target_exists=$target_exists
-    snapshot=$(declare -p active_devices active_sizes active_priorities)
-    if ! confirm_replacement "$recommended_bytes" "$planned_bytes"; then
+    if [[ "$provision" == false ]]; then
+      planned_bytes=$(swap_capacity "$target") || error_exit "Não foi possível verificar o tamanho do alvo."
+    fi
+    if [[ "$confirmation" == migrate ]]; then
+      recommendation=$size
+      if [[ -z "$recommendation" ]]; then recommendation=$(recommended_size) || recommendation=; fi
+      recommended_bytes=
+      if [[ -n "$recommendation" ]]; then recommended_bytes=$(parse_size_to_bytes "$recommendation"); fi
+      show_swap_replacement "$recommended_bytes" "$planned_bytes"
+      question='Deseja substituir o swap existente?'
+    else
+      log_msg blue "Redimensionamento de $target: $(display_size "$allocated") para $(display_size "$planned_bytes")."
+      if [[ -n "$original_active" ]]; then
+        log_msg yellow "O arquivo atual precisa ser desativado antes de ativar o novo."
+      fi
+      question='Deseja redimensionar o swap existente?'
+    fi
+    if ! confirm_change "$question"; then
       log_msg yellow "Troca cancelada. Swap existente preservado."
       return 0
     fi
     [[ "$(read_fstab)" == "$original_fstab" ]] ||
       error_exit "O fstab foi alterado durante a confirmação. Execute novamente."
     read_active_swaps || error_exit "Não foi possível verificar os swaps após a confirmação."
-    [[ "$(declare -p active_devices active_sizes active_priorities)" == "$snapshot" ]] ||
+    [[ "$(declare -p active_devices active_sizes active_priorities)" == "$active_snapshot" ]] ||
       error_exit "Os swaps ativos mudaram durante a confirmação. Execute novamente."
     inspect_target
-    [[ "$target_exists" == "$planned_target_exists" ]] ||
-      error_exit "O alvo de swap mudou durante a confirmação. Execute novamente."
+    current_snapshot=$(swap_plan_snapshot) || error_exit "Não foi possível revalidar os arquivos ou volumes da troca."
+    [[ "$current_snapshot" == "$storage_snapshot" ]] ||
+      error_exit "O arquivo ou volume de swap mudou durante a confirmação. Execute novamente."
     migration_guards
     if [[ "$provision" == true ]]; then check_space; fi
-    replace=true
+    if [[ "$confirmation" == migrate ]]; then replace=true; fi
   fi
 
   if [[ ! -L "$LOG_FILE" && ( ! -e "$LOG_FILE" || -f "$LOG_FILE" ) ]] &&
@@ -779,10 +856,17 @@ main() {
       fi
     fi
   fi
-  if ! read_active_swaps || ! active_index "$target" >/dev/null; then
+  if ! read_active_swaps || ! index=$(active_index "$target"); then
     error_exit "Não foi possível confirmar que o swap alvo está ativo."
   fi
-  log_msg green "Ativação confirmada: $target."
+  if [[ -n "$confirmation" ]] && ! swap_size_matches "${active_sizes[index]}" "$planned_bytes" "$page_size"; then
+    error_exit "O swap ativo tem capacidade diferente da confirmada. A troca foi interrompida."
+  fi
+  if [[ "$activation_started" == true ]]; then
+    log_msg green "Ativação confirmada: $target."
+  else
+    log_msg green "Swap já ativo: $target."
+  fi
   for index in "${!old_devices[@]}"; do
     deactivate_old "${old_devices[index]}" "${old_priorities[index]}" "${old_options[index]}"
   done
@@ -815,7 +899,7 @@ main() {
   fi
   persist_tuning
   index=$(active_index "$target")
-  log_msg green "Swap ativo em $target: ${active_sizes[index]} bytes. Não é necessário reiniciar."
+  log_msg green "Swap ativo em $target: $(display_size "${active_sizes[index]}"). Não é necessário reiniciar."
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

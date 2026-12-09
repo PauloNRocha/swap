@@ -5,6 +5,12 @@
 ### Alterado
 
 - Em um terminal, mostra o swap existente, o tamanho recomendado pela RAM e o tamanho planejado antes de pedir confirmação para a troca. Sem terminal, a migração continua exigindo `--replace-existing`.
+- Mantém o `/swapfile` quando o tamanho já é adequado; pede confirmação no terminal antes de aumentar ou reduzir o arquivo.
+
+### Corrigido
+
+- Usa a capacidade útil informada pelo kernel para exibir e comparar o tamanho dos swaps ativos.
+- Revalida a identidade e o tamanho dos arquivos e volumes após a confirmação e verifica a capacidade ativada antes de concluir a troca.
 
 ## [1.5.9] - 2026-11-26
 

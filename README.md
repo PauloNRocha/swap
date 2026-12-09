@@ -28,7 +28,7 @@ Script em Bash para provisionar e ajustar SWAP em hosts Debian e Ubuntu. O fluxo
 
 ## Visão geral
 
-O `swap.sh` provisiona swap com persistência no boot. Se encontrar swap em outro arquivo ou dispositivo, só o substitui com confirmação no terminal ou com a opção explícita `--replace-existing`.
+O `swap.sh` provisiona swap com persistência no boot. Se encontrar swap em outro arquivo ou dispositivo, só o substitui com confirmação no terminal ou com a opção explícita `--replace-existing`. No terminal, também compara o tamanho do próprio `/swapfile` com o recomendado.
 
 - Raiz em ext2, ext3, ext4 ou XFS: usa `/swapfile`. Se a raiz estiver em um LV, o arquivo ocupa espaço dentro do filesystem desse LV; o script não altera a estrutura do LVM.
 - Raiz em Btrfs: usa `/swapfile` com NOCOW e verifica se o arquivo atende às restrições de mapeamento do Btrfs.
@@ -52,7 +52,7 @@ Além da criação do swap, o script:
 
 - Detecta a quantidade de RAM instalada.
 - Inventaria swaps ativos e persistentes antes de decidir o que fazer. Se o inventário falhar, não altera o swap.
-- Usa o tamanho automático para novas áreas de swap sem `--size`. Reaproveita o alvo existente por padrão.
+- Usa o tamanho automático sem `--size`. Mantém um `/swapfile` adequado e, no terminal, pede confirmação antes de redimensionar um arquivo que não esteja no tamanho recomendado.
 - Verifica espaço disponível apenas se precisar alocar um novo arquivo ou volume.
 - Antes de migrar swaps compatíveis do `fstab`, mostra o estado e o tamanho das áreas existentes e pede confirmação no terminal. Uma vez autorizada a troca, confirma o novo swap antes de desativar os antigos e tenta reativá-los se algo falhar.
 - Persiste o alvo no `fstab` sem modificar a configuração de outras montagens e sem alterar as permissões existentes do arquivo.
@@ -60,7 +60,7 @@ Além da criação do swap, o script:
 
 ## Lógica de tamanho automático
 
-Quando precisa criar swap e `--size` não é informado, o script calcula um tamanho com base na RAM total detectada no host. Se o alvo já existir, seu tamanho é preservado.
+Sem `--size`, o script calcula um tamanho com base na RAM total detectada no host. Se o `/swapfile` já existir, o terminal mostra se vale propor um redimensionamento. Sem terminal, o tamanho atual é preservado.
 
 A escolha não segue a regra antiga de "swap = 2x RAM", porque essa regra costuma gerar valores exagerados em servidores modernos. Em vez disso, o script usa faixas conservadoras: hosts com pouca RAM recebem proporcionalmente mais swap, enquanto hosts com mais RAM recebem um limite mais controlado.
 
@@ -114,9 +114,13 @@ sudo ./swap.sh --size 512M
 sudo ./swap.sh --size 2g
 ```
 
-Em um terminal, se o script encontrar outro swap compatível no `fstab` (por exemplo, `/swap.img`), mostra o tamanho atual, a referência calculada pela RAM e o tamanho planejado para o alvo. A confirmação é `[s/N]`: responda `s` ou `sim` para trocar. Pressionar **Enter**, responder `n` ou encerrar a entrada mantém o swap e a configuração como estão.
+Em um terminal, se o único swap for o próprio `/swapfile`, o script mostra a capacidade atual e o tamanho recomendado pela RAM (ou o solicitado com `--size`). Se forem equivalentes, mantém o arquivo sem perguntar. Se o tamanho atual for maior ou menor, mostra a mudança proposta e pede confirmação antes de redimensionar.
 
-Sem terminal, o script não pede entrada e preserva outros swaps. `--size` define o tamanho desejado, mas por si só não autoriza substituir outro arquivo ou dispositivo. Um `/swapfile` que já seja o alvo continua a ser reaproveitado; use `--size` se quiser redimensioná-lo.
+Se houver outro swap compatível no `fstab` (por exemplo, `/swap.img`), o script mostra também qual alvo vai usar. Para swaps ativos, exibe a capacidade útil reportada pelo kernel; para inativos, exibe o tamanho alocado do arquivo ou volume.
+
+A confirmação é `[s/N]`: responda `s` ou `sim` para prosseguir. Pressionar **Enter**, responder `n` ou encerrar a entrada preserva a configuração.
+
+Sem terminal, `--size` permite redimensionar o próprio `/swapfile`, mas não autoriza substituir outro arquivo ou dispositivo. Use `--replace-existing` para autorizar essa substituição sem confirmação ou junto com `--size` para redimensionar sem pergunta no terminal.
 
 Para verificar antes de decidir, execute estes comandos de leitura:
 
