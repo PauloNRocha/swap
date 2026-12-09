@@ -2,6 +2,16 @@
 
 ## [Não lançado]
 
+## [1.6.1] - 2026-12-09
+
+### Alterado
+
+- Avisa sobre o risco de travamento sob pressão de memória antes de criar ou ativar swap em zvol, ou de deixá-lo como único swap configurado. Sem terminal, exige `--allow-zvol-swap` mesmo com `--replace-existing`. Manter o zvol ativo sem retirar outros swaps não exige nova autorização.
+
+### Corrigido
+
+- Verifica a capacidade útil após ativar um swap criado, substituído ou redimensionado, inclusive sem confirmação interativa. Se o tamanho divergir do plano além da tolerância de uma página do kernel, interrompe a operação e aciona a recuperação.
+
 ## [1.6.0] - 2026-12-09
 
 ### Alterado

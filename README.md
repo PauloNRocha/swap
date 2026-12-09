@@ -1,6 +1,6 @@
 # Provisionamento de SWAP para Debian e Ubuntu
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.6.0-blue.svg" alt="Versão">
+  <img src="https://img.shields.io/badge/version-1.6.1-blue.svg" alt="Versão">
   <img src="https://img.shields.io/badge/license-MIT-green.svg" alt="Licença">
   <img src="https://img.shields.io/badge/platform-Linux-lightgrey.svg" alt="Plataforma">
   <img src="https://img.shields.io/badge/shell-Bash-yellow.svg" alt="Shell">
@@ -32,7 +32,7 @@ O `swap.sh` provisiona swap com persistência no boot. Se encontrar swap em outr
 
 - Raiz em ext2, ext3, ext4 ou XFS: usa `/swapfile`. Se a raiz estiver em um LV, o arquivo ocupa espaço dentro do filesystem desse LV; o script não altera a estrutura do LVM.
 - Raiz em Btrfs: usa `/swapfile` com NOCOW e verifica se o arquivo atende às restrições de mapeamento do Btrfs.
-- Raiz em ZFS: usa `/dev/zvol/<pool>/swap`. Um volume existente só é reutilizado se tiver uma assinatura de swap válida; não é redimensionado pelo script.
+- Raiz em ZFS: pode usar `/dev/zvol/<pool>/swap` mediante autorização. O script não redimensiona nem recria um zvol de swap já ativo.
 
 Além da criação do swap, o script:
 
@@ -131,13 +131,31 @@ findmnt --fstab --types swap --output SOURCE,OPTIONS
 sudo lvs -o vg_name,lv_name,lv_size,lv_attr  # Apenas se o host usa LVM
 ```
 
-Se a troca for intencional, execute em janela de manutenção. Use `--replace-existing` para autorizar sem pergunta, inclusive em automação. O exemplo abaixo troca um swap compatível do `fstab` por um alvo de `4 GiB` e **não apaga nem redimensiona o LV antigo**:
+Se a troca for intencional, execute em janela de manutenção. Use `--replace-existing` para autorizar a substituição sem pergunta. O exemplo abaixo troca um swap compatível do `fstab` por um arquivo de `4 GiB` e **não apaga nem redimensiona o LV antigo**. Se o alvo for um zvol, veja a autorização adicional em [Swap em ZFS](#swap-em-zfs).
 
 ```bash
 sudo ./swap.sh --replace-existing --size 4G
 ```
 
 O modo de migração não é um redimensionador de LVM. Ele recusa swaps ativos sem entrada correspondente no `fstab`, unidades independentes do systemd e configurações detectadas de hibernação ou swap criptografado. Nesses casos, planeje a troca manualmente.
+
+### Swap em ZFS
+
+Usar um zvol como swap no Linux pode travar o sistema sob pressão de memória, mesmo com os parâmetros recomendados. O ZFS pode precisar de memória para atender à gravação enquanto o kernel tenta liberar memória por meio do swap. Prefira uma partição de swap fora do ZFS. O script não cria essa partição automaticamente. [Documentação do OpenZFS](https://openzfs.github.io/openzfs-docs/Basic%20Concepts/Datasets/ZVOLs.html#swap-on-a-zvol)
+
+O script mostra o aviso antes de criar ou ativar swap em zvol e antes de retirar outros swaps para deixar o zvol como único swap configurado, mesmo se ele já estiver ativo. No terminal, o aviso faz parte da confirmação da operação, cuja resposta padrão é não. Sem terminal, ou para aceitar o risco sem pergunta, informe `--allow-zvol-swap`:
+
+```bash
+sudo ./swap.sh --allow-zvol-swap
+```
+
+Se a operação também substituir outro swap sem confirmação, use as duas opções:
+
+```bash
+sudo ./swap.sh --replace-existing --allow-zvol-swap
+```
+
+`--replace-existing` não aceita o risco do zvol por si só, e `--allow-zvol-swap` não autoriza substituir outro swap. Manter um zvol alvo já ativo sem retirar outros swaps não exige nova autorização.
 
 Ajuda:
 
@@ -151,9 +169,9 @@ Durante a execução, o script segue esta ordem:
 
 1. Valida argumentos, privilégios e dependências e bloqueia execuções simultâneas.
 2. Identifica o backend, lê o `fstab` e lista os swaps ativos.
-3. Para swaps fora do alvo, verifica se a migração é permitida e só prossegue com confirmação no terminal ou `--replace-existing`.
+3. Verifica se a migração é permitida. Para trocar outro swap sem terminal, exige `--replace-existing`. Se a operação também criar, ativar ou deixar como único swap um zvol, exige ainda `--allow-zvol-swap` sem terminal.
 4. Reaproveita o alvo válido ou verifica o espaço e prepara uma nova área. Faz backup do `fstab` se houver mudança.
-5. Ativa e verifica o alvo. Na migração, desativa os swaps anteriores só depois dessa verificação.
+5. Ativa e verifica o alvo. Ao criar, redimensionar ou migrar swap, confere a capacidade ativa mesmo sem confirmação interativa. Na migração, só desativa os swaps anteriores depois dessa checagem.
 6. Atualiza o `fstab` e recarrega as unidades do systemd quando aplicável.
 7. Persiste e tenta aplicar os ajustes de memória virtual. Não solicita reinício.
 
@@ -211,6 +229,7 @@ Execute sem `sudo`. Os testes usam fixtures e comandos simulados. Não ativam sw
 
 ## Observações operacionais
 
+- Quando o tamanho planejado é o tamanho alocado, a capacidade útil pode ser até uma página do kernel menor. Se a diferença for maior ou a capacidade exceder o plano, o script interrompe a operação sem persistir a troca e tenta recuperar o estado anterior.
 - Em hosts com ZFS, o backend de swap é `zvol`; não é usado `swapfile`.
 - Durante uma migração, se algum swap antigo não puder ser reativado no rollback, o script preserva o novo para manter capacidade de swap. Nessa situação, revise `swapon --show`, o `fstab` e os caminhos informados no erro antes de repetir a operação ou reiniciar.
 - O fluxo foi pensado para operação individual no host. Para automação em lote, o ideal é complementar com uma camada de orquestração e validação externa.
