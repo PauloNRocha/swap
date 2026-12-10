@@ -492,8 +492,60 @@ find_fstab_options() {
   return 1
 }
 
+can_count_other_swap() {
+  local device=$1 chain
+  is_block_device "$device" || return 0
+  chain=$(LC_ALL=C lsblk --inverse --raw --noheadings --output KNAME -- "$device" 2>/dev/null) || return 1
+  # A capacidade lógica do zram depende da mesma RAM que MemAvailable estima.
+  [[ -n "$chain" ]] && ! grep -qxE 'zram[0-9]+' <<< "$chain"
+}
+
+check_swapoff_memory() {
+  local target_device=$1 table line device size used extra available_kib
+  local target_used_kib=-1 other_free_kib=0
+
+  if ! table=$(LC_ALL=C swapon --show=NAME,SIZE,USED --bytes --raw --noheadings); then
+    log_msg red "Desativação de $target_device cancelada: não foi possível consultar o uso dos swaps ativos." >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    read -r device size used extra <<< "$line"
+    if [[ "$device" != /* || "$device" == *\\* || ! "$size" =~ ^[1-9][0-9]{0,17}$ ||
+          ! "$used" =~ ^(0|[1-9][0-9]{0,17})$ || -n "$extra" ]] || (( used > size )); then
+      log_msg red "Desativação de $target_device cancelada: dados de uso de swap inválidos." >&2
+      return 1
+    fi
+    # Compara em KiB, a mesma unidade de MemAvailable; o espaço do alvo não conta.
+    if same_device "$device" "$target_device"; then
+      target_used_kib=$(((used + 1023) / 1024))
+    elif (( used < size )) && can_count_other_swap "$device"; then
+      other_free_kib=$((other_free_kib + (size - used) / 1024))
+    fi
+  done <<< "$table"
+
+  if (( target_used_kib < 0 )); then
+    log_msg red "Desativação de $target_device cancelada: o alvo não consta no inventário de swaps ativos." >&2
+    return 1
+  fi
+  if (( target_used_kib == 0 )); then return 0; fi
+
+  if ! available_kib=$(awk '$1 == "MemAvailable:" && $3 == "kB" {print $2; exit}' "$MEMINFO") ||
+     [[ ! "$available_kib" =~ ^(0|[1-9][0-9]{0,15})$ ]]; then
+    log_msg red "Desativação de $target_device cancelada: não foi possível obter MemAvailable." >&2
+    return 1
+  fi
+  if (( target_used_kib > available_kib + other_free_kib )); then
+    log_msg red "Desativação de $target_device cancelada: capacidade estimada insuficiente para liberar $target_used_kib KiB em uso. RAM disponível: $available_kib KiB; livre contabilizado nos outros swaps: $other_free_kib KiB." >&2
+    log_msg yellow "Reduza a carga de memória ou disponibilize outro swap e tente novamente." >&2
+    return 1
+  fi
+  return 0
+}
+
 deactivate_old() {
   local device=$1 priority=$2 options=$3
+  check_swapoff_memory "$device" || exit 1
   off_devices+=("$device") off_priorities+=("$priority") off_options+=("$options")
   swapoff -- "$device" || error_exit "Falha ao desativar $device."
 }
@@ -556,8 +608,12 @@ rollback() {
         swapon "${swap_args[@]}" -- "$device" || { log_msg red "Não foi possível reativar $device." >&2; healthy=false; }
       done
       if [[ "$activation_started" == true ]]; then
-        if [[ "$healthy" != true ]] || { active_index "$target" >/dev/null && ! swapoff -- "$target"; }; then
+        if [[ "$healthy" != true ]]; then
           safe_to_remove=false
+        elif active_index "$target" >/dev/null; then
+          if ! check_swapoff_memory "$target" || ! swapoff -- "$target"; then
+            safe_to_remove=false
+          fi
         fi
       fi
     else
@@ -802,6 +858,7 @@ main() {
   fi
 
   if [[ -n "$confirmation" ]]; then
+    # A ocupação varia durante a pergunta e só é verificada antes de swapoff.
     active_snapshot=$(declare -p active_devices active_sizes active_priorities)
     storage_snapshot=$(swap_plan_snapshot) || error_exit "Não foi possível verificar os arquivos ou volumes da troca."
     if [[ "$target_exists" == true && "$assess_target" == true ]]; then

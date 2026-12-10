@@ -2,6 +2,11 @@
 
 ## [Não lançado]
 
+### Adicionado
+
+- Verifica o uso do swap, a RAM disponível e o espaço livre nos outros swaps antes de cada desativação. Cancela a operação quando a capacidade estimada é insuficiente, inclusive durante a recuperação.
+- Não conta o espaço lógico livre do zram como capacidade adicional de swap na estimativa para desativação.
+
 ## [1.6.1] - 2026-12-09
 
 ### Alterado

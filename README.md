@@ -54,6 +54,7 @@ Além da criação do swap, o script:
 - Inventaria swaps ativos e persistentes antes de decidir o que fazer. Se o inventário falhar, não altera o swap.
 - Usa o tamanho automático sem `--size`. Mantém um `/swapfile` adequado e, no terminal, pede confirmação antes de redimensionar um arquivo que não esteja no tamanho recomendado.
 - Verifica espaço disponível apenas se precisar alocar um novo arquivo ou volume.
+- Antes de cada desativação de swap, compara seu uso com a RAM disponível e o espaço livre nos outros swaps ativos.
 - Antes de migrar swaps compatíveis do `fstab`, mostra o estado e o tamanho das áreas existentes e pede confirmação no terminal. Uma vez autorizada a troca, confirma o novo swap antes de desativar os antigos e tenta reativá-los se algo falhar.
 - Persiste o alvo no `fstab` sem modificar a configuração de outras montagens e sem alterar as permissões existentes do arquivo.
 - Configura `vm.swappiness=10`, `vm.vfs_cache_pressure=50`, `vm.dirty_ratio=15` e `vm.dirty_background_ratio=5` no arquivo dedicado em `sysctl.d`, sem editar `/etc/sysctl.conf`.
@@ -230,6 +231,9 @@ Execute sem `sudo`. Os testes usam fixtures e comandos simulados. Não ativam sw
 ## Observações operacionais
 
 - Quando o tamanho planejado é o tamanho alocado, a capacidade útil pode ser até uma página do kernel menor. Se a diferença for maior ou a capacidade exceder o plano, o script interrompe a operação sem persistir a troca e tenta recuperar o estado anterior.
+- Variações de uso durante a confirmação não invalidam o plano. Antes de cada `swapoff`, inclusive durante a recuperação, o script mede o uso novamente. Se não puder verificar os dados ou se o uso exceder `MemAvailable` mais o espaço livre contabilizado nos demais swaps, não chama `swapoff`. Reduza a carga de memória ou disponibilize outro swap antes de tentar de novo.
+- A capacidade lógica livre de um dispositivo zram, mesmo identificado sob outra camada de bloco, não é somada à RAM disponível: o zram armazena páginas comprimidas na própria RAM. Dispositivos de bloco que não puderem ser identificados também ficam fora dessa soma. [zram](https://docs.kernel.org/admin-guide/blockdev/zram.html)
+- `MemAvailable` é uma estimativa, não uma garantia: o kernel ainda pode recusar a desativação. O PSI em `/proc/pressure/memory` pode ajudar no diagnóstico, mas o script não o usa como limite, pois ele mede tempo de espera, não capacidade. [MemAvailable](https://docs.kernel.org/filesystems/proc.html) · [PSI](https://docs.kernel.org/accounting/psi.html)
 - Em hosts com ZFS, o backend de swap é `zvol`; não é usado `swapfile`.
 - Durante uma migração, se algum swap antigo não puder ser reativado no rollback, o script preserva o novo para manter capacidade de swap. Nessa situação, revise `swapon --show`, o `fstab` e os caminhos informados no erro antes de repetir a operação ou reiniciar.
 - O fluxo foi pensado para operação individual no host. Para automação em lote, o ideal é complementar com uma camada de orquestração e validação externa.
