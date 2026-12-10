@@ -65,6 +65,7 @@ Uso: $0 [opções]
                       Com --size, também autoriza redimensionar o alvo sem perguntar.
   --allow-zvol-swap   Aceita o risco de criar, ativar ou migrar para swap em zvol.
                       Sem terminal, é exigido para essas operações.
+  --tune              Aplica os ajustes opcionais de memória virtual.
   --help              Exibe esta ajuda.
 EOF_HELP
 }
@@ -701,7 +702,7 @@ main() {
   local original_active='' original_priority='' work_dir='' staged_file='' fstab_changed=false
   local zvol_created=false zvol_guid='' file_installed=false installed_id=''
   local prepared_with_dd=false activation_started=false committed=false
-  local log_enabled=false
+  local log_enabled=false tune=false
   local -a active_devices active_sizes active_priorities foreign_fstab foreign_fstab_devices
   local -a foreign_fstab_options target_entries fstab_lines swap_args
   local -a old_devices=() old_priorities=() old_options=() off_devices=() off_priorities=() off_options=()
@@ -715,15 +716,17 @@ main() {
         shift ;;
       --replace-existing) replace=true ;;
       --allow-zvol-swap) allow_zvol_swap=true ;;
+      --tune) tune=true ;;
       --help) exibir_ajuda; return ;;
       *) error_exit "Opção inválida: $1. Consulte --help." ;;
     esac
     shift
   done
   require_root
-  for device in findmnt findfs swapon swapoff blkid lsblk mkswap stat mktemp cmp df awk flock sysctl; do
+  for device in findmnt findfs swapon swapoff blkid lsblk mkswap stat mktemp cmp df awk flock; do
     check_command "$device"
   done
+  if [[ "$tune" == true ]]; then check_command sysctl; fi
   umask 077
   [[ ! -L "$LOCK_FILE" && ( ! -e "$LOCK_FILE" || ( -f "$LOCK_FILE" && -O "$LOCK_FILE" ) ) ]] ||
     error_exit "Arquivo de bloqueio inválido: $LOCK_FILE."
@@ -987,7 +990,7 @@ main() {
       log_msg yellow "Não foi possível recarregar o systemd. Execute systemctl daemon-reload após verificar o fstab."
     fi
   fi
-  persist_tuning
+  if [[ "$tune" == true ]]; then persist_tuning; fi
   index=$(active_index "$target")
   log_msg green "Swap ativo em $target: $(display_size "${active_sizes[index]}"). Não é necessário reiniciar."
 }

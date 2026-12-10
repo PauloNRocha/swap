@@ -7,6 +7,10 @@
 - Verifica o uso do swap, a RAM disponível e o espaço livre nos outros swaps antes de cada desativação. Cancela a operação quando a capacidade estimada é insuficiente, inclusive durante a recuperação.
 - Não conta o espaço lógico livre do zram como capacidade adicional de swap na estimativa para desativação.
 
+### Alterado
+
+- Os ajustes de memória virtual passaram a exigir `--tune`. Sem a opção, o script gerencia apenas o swap e não altera nem reaplica ajustes existentes.
+
 ## [1.6.1] - 2026-12-09
 
 ### Alterado

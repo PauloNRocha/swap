@@ -302,6 +302,16 @@ assert_no_file() { [[ ! -e "$SWAP_FILE" ]] || fail "arquivo de swap não deveria
 assert_no_fstab_write() { cmp -s "$FSTAB" "$case_dir/original" || fail "fstab foi alterado"; }
 assert_no_swap_commands() { ! grep -Eq '^(on|off|fallocate|zfs (create|destroy)) ' "$trace" || fail "operação de swap inesperada"; }
 
+write_tuning_profile() {
+  cat > "$1" <<'EOF_TUNING'
+# Gerenciado pelo swap.sh
+vm.swappiness = 10
+vm.vfs_cache_pressure = 50
+vm.dirty_ratio = 15
+vm.dirty_background_ratio = 5
+EOF_TUNING
+}
+
 setup lvm-preservado
 set_lvs
 cp "$FSTAB" "$case_dir/original"
@@ -327,9 +337,8 @@ run 0 --size 08m
 grep -qF '/dev/mapper/vg-root / ext4' "$FSTAB" || fail "linha da raiz alterada"
 grep -qF "$SWAP_FILE 8384512 " "$active" || fail "arquivo não ativo"
 [[ "$(stat -c %a "$FSTAB")" == 640 && "$(stat -c %a "$SWAP_FILE")" == 600 ]] || fail "permissões"
-grep -qx 'vm.swappiness = 10' "$SYSCTL_FILE" || fail "sysctl não persistido"
-grep -qx 'vm.swappiness=42' "$case_dir/etc/sysctl.conf" || fail "sysctl.conf foi modificado"
-grep -q 'sysctl -p' "$trace" || fail "sysctl não aplicado"
+[[ ! -e "${SYSCTL_FILE%/*}" ]] || fail "criou configuração de sysctl sem --tune"
+! grep -q '^sysctl ' "$trace" || fail "executou sysctl sem --tune"
 
 setup primeira-execucao-tamanho-automatico
 printf 'MemTotal: 8388608 kB\n' > "$MEMINFO"
@@ -392,12 +401,13 @@ for resposta in nao enter eof; do
     enter) printf '\n' > "$case_dir/input" ;;
   esac
   cp "$FSTAB" "$case_dir/original"
-  run 0 --size 4G
+  run 0 --size 4G --tune
   grep -qF "$foreign_file: 2.00GiB (inativo; tamanho alocado; abaixo da referência)" "$case_dir/output" || fail "não mostrou o swap inativo"
   grep -qF 'Tamanho de referência pela RAM: 3.00GiB.' "$case_dir/output" || fail "não mostrou a referência"
   grep -qF "$SWAP_FILE (4.00GiB)" "$case_dir/output" || fail "não mostrou o tamanho solicitado"
   grep -qF 'Troca cancelada' "$case_dir/output" || fail "não confirmou o cancelamento"
   [[ ! -s "$active" && ! -e "$SYSCTL_FILE" ]] || fail "cancelamento alterou o sistema"
+  ! grep -q '^sysctl ' "$trace" || fail "aplicou ajustes após cancelar a troca"
   assert_no_swap_commands
   assert_no_file
   assert_no_fstab_write
@@ -890,12 +900,13 @@ printf 'MemTotal: 2000000 kB\nMemAvailable: 0 kB\n' > "$MEMINFO"
 printf '%s 4194304\n' "$SWAP_FILE" > "$usage"
 fail_fstab_move=true
 cp "$FSTAB" "$case_dir/original"
-run 1 --size 8M
+run 1 --size 8M --tune
 grep -qF 'capacidade estimada insuficiente' "$case_dir/output" || fail "não protegeu o swap na recuperação"
 grep -qF 'Rollback incompleto' "$case_dir/output" || fail "não avisou que o novo swap foi preservado"
 ! grep -q '^off ' "$trace" || fail "tentou desativar durante rollback sem capacidade"
 grep -qF "$SWAP_FILE 8384512 " "$active" || fail "não preservou o novo swap ativo"
 [[ -f "$SWAP_FILE" && ! -e "$SYSCTL_FILE" ]] || fail "removeu o swap ativo ou persistiu ajustes"
+! grep -q '^sysctl ' "$trace" || fail "aplicou ajustes após falha no provisionamento"
 assert_no_fstab_write
 
 setup swapfile-redimensionado
@@ -950,15 +961,38 @@ assert_no_file
 assert_no_fstab_write
 assert_no_swap_commands
 
+setup sysctl-anterior-intocado-sem-tune
+set_existing_file
+mkdir -p -- "${SYSCTL_FILE%/*}"
+write_tuning_profile "$SYSCTL_FILE"
+cp -- "$SYSCTL_FILE" "$case_dir/sysctl.original"
+cp -- "$case_dir/etc/sysctl.conf" "$case_dir/legacy.original"
+profile_id=$(stat -c '%d:%i:%a:%y:%z' -- "$SYSCTL_FILE")
+run 0
+cmp -s -- "$SYSCTL_FILE" "$case_dir/sysctl.original" || fail "perfil anterior foi alterado"
+[[ $(stat -c '%d:%i:%a:%y:%z' -- "$SYSCTL_FILE") == "$profile_id" ]] || fail "perfil anterior foi regravado"
+cmp -s -- "$case_dir/etc/sysctl.conf" "$case_dir/legacy.original" || fail "sysctl.conf foi modificado"
+! grep -q '^sysctl ' "$trace" || fail "reaplicou o perfil anterior sem --tune"
+
+setup sysctl-somente-com-tune
+write_tuning_profile "$case_dir/sysctl.expected"
+cp -- "$case_dir/etc/sysctl.conf" "$case_dir/legacy.original"
+run 0 --size 8M --tune
+cmp -s -- "$SYSCTL_FILE" "$case_dir/sysctl.expected" || fail "perfil não persistido"
+grep -qxF "sysctl -p $SYSCTL_FILE" "$trace" || fail "perfil não aplicado"
+cmp -s -- "$case_dir/etc/sysctl.conf" "$case_dir/legacy.original" || fail "sysctl.conf foi modificado"
+
 setup sysctl-falha-no-kernel
 fail_apply=true
-run 0 --size 8M
+run 0 --size 8M --tune
 grep -q 'nem todos os ajustes' "$case_dir/output" || fail "sucesso parcial não reportado"
+grep -qF "$SWAP_FILE 8384512 " "$active" || fail "falha no sysctl descartou o swap ativo"
 
 setup sysctl-admin-preservado
 mkdir -p "${SYSCTL_FILE%/*}"
 printf 'vm.swappiness=99\n' > "$SYSCTL_FILE"
-run 0 --size 8M
+run 0 --size 8M --tune
+grep -qF 'já existe com conteúdo diferente' "$case_dir/output" || fail "não avisou sobre a configuração do administrador"
 grep -qx 'vm.swappiness=99' "$SYSCTL_FILE" || fail "configuração do administrador foi sobrescrita"
 ! grep -q '^sysctl ' "$trace" || fail "arquivo do administrador não deve ser aplicado automaticamente"
 
