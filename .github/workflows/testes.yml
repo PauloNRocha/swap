@@ -29,7 +29,7 @@ jobs:
           BASE_IMAGE: ${{ matrix.image }}
         run: |
           docker build --build-arg BASE_IMAGE="$BASE_IMAGE" --tag swap-ci - <<'DOCKERFILE'
-          ARG BASE_IMAGE
+          ARG BASE_IMAGE=debian:12
           FROM ${BASE_IMAGE}
           RUN apt-get update \
               && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends shellcheck util-linux \

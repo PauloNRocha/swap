@@ -460,8 +460,9 @@ create_zvol() {
 
 install_staged_file() {
   installed_id=$(stat -c '%d:%i' -- "$staged_file") || error_exit "Falha ao identificar o arquivo de swap preparado."
-  mv -T --no-clobber -- "$staged_file" "$target" && [[ ! -e "$staged_file" ]] ||
+  if ! mv -T --no-clobber -- "$staged_file" "$target" || [[ -e "$staged_file" ]]; then
     error_exit "Não foi possível instalar o novo arquivo de swap: $target."
+  fi
   file_installed=true
 }
 
