@@ -1,0 +1,49 @@
+name: Testes
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validar:
+    name: Validar (${{ matrix.image }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['debian:12', 'debian:13', 'ubuntu:22.04', 'ubuntu:24.04', 'ubuntu:26.04']
+
+    steps:
+      - name: Obter código
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Preparar imagem de teste
+        env:
+          BASE_IMAGE: ${{ matrix.image }}
+        run: |
+          docker build --build-arg BASE_IMAGE="$BASE_IMAGE" --tag swap-ci - <<'DOCKERFILE'
+          ARG BASE_IMAGE
+          FROM ${BASE_IMAGE}
+          RUN apt-get update \
+              && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends shellcheck util-linux \
+              && rm -rf /var/lib/apt/lists/*
+          DOCKERFILE
+
+      - name: Validar sintaxe, ShellCheck e regressões sem root
+        run: |
+          docker run --rm --user 65534:65534 --cap-drop=ALL \
+            --security-opt=no-new-privileges --network=none \
+            --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/src,readonly" --workdir /src \
+            swap-ci bash -euo pipefail -c '
+              bash -n swap.sh
+              bash -n tests/swap-regression.sh
+              shellcheck -x swap.sh tests/swap-regression.sh
+              bash tests/swap-regression.sh
+            '

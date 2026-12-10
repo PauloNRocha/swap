@@ -4,6 +4,7 @@
   <img src="https://img.shields.io/badge/license-MIT-green.svg" alt="Licença">
   <img src="https://img.shields.io/badge/platform-Linux-lightgrey.svg" alt="Plataforma">
   <img src="https://img.shields.io/badge/shell-Bash-yellow.svg" alt="Shell">
+  <a href="https://github.com/PauloNRocha/swap/actions/workflows/testes.yml"><img src="https://github.com/PauloNRocha/swap/actions/workflows/testes.yml/badge.svg" alt="Testes automatizados"></a>
 </p>
 
 Script em Bash para provisionar e ajustar SWAP em hosts Debian e Ubuntu. O fluxo detecta o backend compatível com o filesystem em uso, aplica a configuração persistente no sistema e registra a execução em log.
@@ -277,8 +278,13 @@ Resultado esperado:
 
 ## Testes de regressão
 
+O GitHub Actions verifica a sintaxe Bash, roda o ShellCheck e executa a suíte de regressão em contêineres oficiais do Debian 12 e 13 e do Ubuntu 22.04, 24.04 e 26.04 LTS a cada push de branch e pull request. Os testes rodam sem root, sem rede e com acesso somente de leitura ao repositório.
+
+Para repetir as verificações localmente:
+
 ```bash
 bash -n swap.sh
+bash -n tests/swap-regression.sh
 shellcheck -x swap.sh tests/swap-regression.sh
 bash tests/swap-regression.sh
 ```
