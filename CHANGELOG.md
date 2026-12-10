@@ -2,10 +2,12 @@
 
 ## [Não lançado]
 
+## [1.7.0] - 2026-12-10
+
 ### Adicionado
 
-- Verifica o uso do swap, a RAM disponível e o espaço livre nos outros swaps antes de cada desativação. Cancela a operação quando a capacidade estimada é insuficiente, inclusive durante a recuperação.
-- Não conta o espaço lógico livre do zram como capacidade adicional de swap na estimativa para desativação.
+- Antes de cada `swapoff`, inclusive durante a recuperação, verifica o uso do swap, a RAM disponível e o espaço livre nos demais swaps. Cancela a desativação quando a capacidade estimada é insuficiente ou não pode ser verificada. O espaço lógico livre do zram não entra nessa conta.
+- GitHub Actions valida a sintaxe Bash, executa o ShellCheck e roda os testes de regressão sem root em cinco ambientes: Debian 12 e 13 e Ubuntu 22.04, 24.04 e 26.04 LTS.
 
 ### Alterado
 

@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-SCRIPT_VERSION=1.6.1
+SCRIPT_VERSION=1.7.0
 LOG_FILE="/var/log/swap_script.log"
 FSTAB="/etc/fstab"
 SYSCTL_FILE="/etc/sysctl.d/90-swap-script.conf"
