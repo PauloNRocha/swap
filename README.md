@@ -1,9 +1,10 @@
 # Provisionamento de SWAP para Debian e Ubuntu
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.6.1-blue.svg" alt="Versão">
+  <img src="https://img.shields.io/badge/version-1.7.0-blue.svg" alt="Versão">
   <img src="https://img.shields.io/badge/license-MIT-green.svg" alt="Licença">
   <img src="https://img.shields.io/badge/platform-Linux-lightgrey.svg" alt="Plataforma">
   <img src="https://img.shields.io/badge/shell-Bash-yellow.svg" alt="Shell">
+  <a href="https://github.com/PauloNRocha/swap/actions/workflows/testes.yml"><img src="https://github.com/PauloNRocha/swap/actions/workflows/testes.yml/badge.svg" alt="Testes automatizados"></a>
 </p>
 
 Script em Bash para provisionar e ajustar SWAP em hosts Debian e Ubuntu. O fluxo detecta o backend compatível com o filesystem em uso, aplica a configuração persistente no sistema e registra a execução em log.
@@ -16,6 +17,7 @@ Script em Bash para provisionar e ajustar SWAP em hosts Debian e Ubuntu. O fluxo
 - [Lógica de tamanho automático](#lógica-de-tamanho-automático)
 - [Pré-requisitos](#pré-requisitos)
 - [Operação](#operação)
+- [Ajustes opcionais de memória virtual](#ajustes-opcionais-de-memória-virtual)
 - [Fluxo de execução](#fluxo-de-execução)
 - [Artefatos e alterações](#artefatos-e-alterações)
 - [Validação pós-execução](#validação-pós-execução)
@@ -38,12 +40,13 @@ Além da criação do swap, o script:
 
 - cria backup do `/etc/fstab` antes de alterá-lo;
 - atualiza o `/etc/fstab`;
-- grava os ajustes de memória virtual em `/etc/sysctl.d/90-swap-script.conf` e tenta aplicá-los imediatamente;
 - registra mensagens de provisionamento em `/var/log/swap_script.log`.
+
+Por padrão, o script só gerencia o swap. Para aplicar também ajustes de memória virtual, use [`--tune`](#ajustes-opcionais-de-memória-virtual).
 
 ## Compatibilidade
 
-- Debian e Ubuntu. A persistência dos ajustes usa `sysctl.d`, pois o Debian 13 não carrega mais `/etc/sysctl.conf` no boot padrão.
+- Debian e Ubuntu.
 - Execução como `root` ou com `sudo`.
 - Suporte a ZFS no sistema raiz com criação de swap via `zvol`.
 - Tamanhos personalizados em MiB (`M`) ou GiB (`G`), com sufixo em maiúsculas ou minúsculas.
@@ -54,9 +57,9 @@ Além da criação do swap, o script:
 - Inventaria swaps ativos e persistentes antes de decidir o que fazer. Se o inventário falhar, não altera o swap.
 - Usa o tamanho automático sem `--size`. Mantém um `/swapfile` adequado e, no terminal, pede confirmação antes de redimensionar um arquivo que não esteja no tamanho recomendado.
 - Verifica espaço disponível apenas se precisar alocar um novo arquivo ou volume.
+- Antes de cada desativação de swap, compara seu uso com a RAM disponível e o espaço livre nos outros swaps ativos.
 - Antes de migrar swaps compatíveis do `fstab`, mostra o estado e o tamanho das áreas existentes e pede confirmação no terminal. Uma vez autorizada a troca, confirma o novo swap antes de desativar os antigos e tenta reativá-los se algo falhar.
 - Persiste o alvo no `fstab` sem modificar a configuração de outras montagens e sem alterar as permissões existentes do arquivo.
-- Configura `vm.swappiness=10`, `vm.vfs_cache_pressure=50`, `vm.dirty_ratio=15` e `vm.dirty_background_ratio=5` no arquivo dedicado em `sysctl.d`, sem editar `/etc/sysctl.conf`.
 
 ## Lógica de tamanho automático
 
@@ -163,6 +166,70 @@ Ajuda:
 sudo ./swap.sh --help
 ```
 
+### Ajustes opcionais de memória virtual
+
+Sem `--tune`, o script não escreve nem reaplica ajustes no kernel ou nos arquivos de sysctl, inclusive os de versões anteriores. Executar sem a opção não desfaz ajustes antigos.
+
+Com `--tune`, ao concluir a configuração de swap, o script tenta aplicar `vm.swappiness=10`, `vm.vfs_cache_pressure=50`, `vm.dirty_ratio=15` e `vm.dirty_background_ratio=5`. Esses valores não são uma recomendação universal: avalie a carga de trabalho e o armazenamento. Gravar os limites em porcentagem substitui os equivalentes em bytes. [Documentação do kernel Linux](https://docs.kernel.org/admin-guide/sysctl/vm.html)
+
+O perfil fica em `/etc/sysctl.d/90-swap-script.conf`, sem editar `/etc/sysctl.conf`. Se o perfil já existir com conteúdo diferente ou não for um arquivo regular, os ajustes são ignorados. Se a aplicação falhar, o script avisa sem desfazer o swap; parte dos parâmetros pode ter sido aplicada e o arquivo pode permanecer para o próximo boot.
+
+**Antes de aplicar:** registre os valores efetivos e se o arquivo já existe. Para cada par de limites `dirty_*`, salve a variante em bytes se estiver ativa; caso contrário, salve a porcentagem.
+
+```bash
+sudo bash <<'BASH'
+set -e
+backup=$(mktemp -d /var/backups/swap-tune.XXXXXX)
+file=/etc/sysctl.d/90-swap-script.conf
+{
+  sysctl vm.swappiness vm.vfs_cache_pressure
+  for key in dirty dirty_background; do
+    bytes=$(sysctl -n "vm.${key}_bytes")
+    if [[ "$bytes" == 0 ]]; then
+      sysctl "vm.${key}_ratio"
+    else
+      printf 'vm.%s_bytes = %s\n' "$key" "$bytes"
+    fi
+  done
+} > "$backup/runtime.conf"
+if [[ ! -e "$file" && ! -L "$file" ]]; then
+  touch "$backup/perfil-ausente"
+fi
+printf 'Backup: %s\n' "$backup"
+BASH
+```
+
+**Aplicar e validar:** depois de confirmar que o backup terminou sem erros, execute:
+
+```bash
+sudo ./swap.sh --tune
+sysctl vm.swappiness vm.vfs_cache_pressure vm.dirty_ratio vm.dirty_background_ratio \
+  vm.dirty_bytes vm.dirty_background_bytes
+```
+
+Se o perfil tiver sido aplicado, os quatro valores devem corresponder aos do arquivo, e os equivalentes em bytes devem mostrar zero. Para validar a persistência, repita a leitura após um reinício planejado: arquivos `sysctl.d` cujo nome vem depois em ordem lexicográfica podem sobrescrever os valores no boot. [sysctl.d(5)](https://manpages.debian.org/trixie/systemd/sysctl.d.5.en.html)
+
+**Reverter apenas os ajustes:** use o caminho exibido no backup e confira os arquivos registrados.
+
+```bash
+backup=/var/backups/swap-tune.XXXXXX  # Exemplo: substitua pelo caminho exibido.
+sudo ls -- "$backup"
+```
+
+Se houver o marcador `perfil-ausente` e o perfil atual tiver sido criado por essa execução, sem alterações posteriores, mova-o para fora de `sysctl.d`. Se o perfil já existia ou se o script não o criou, pule este comando.
+
+```bash
+sudo mv -i -- /etc/sysctl.d/90-swap-script.conf "$backup/perfil-removido.conf"
+```
+
+Em seguida, restaure os valores efetivos:
+
+```bash
+sudo sysctl -p "$backup/runtime.conf"
+```
+
+`sysctl -p` reaplica apenas os valores registrados nesse arquivo, sem recarregar toda a configuração do sistema. Repita a leitura para conferir os valores restaurados. Se não houver backup anterior, consulte os registros ou a política do host; não use os padrões do kernel como substitutos dos valores anteriores. [sysctl(8)](https://manpages.debian.org/trixie/procps/sysctl.8.en.html)
+
 ## Fluxo de execução
 
 Durante a execução, o script segue esta ordem:
@@ -173,14 +240,14 @@ Durante a execução, o script segue esta ordem:
 4. Reaproveita o alvo válido ou verifica o espaço e prepara uma nova área. Faz backup do `fstab` se houver mudança.
 5. Ativa e verifica o alvo. Ao criar, redimensionar ou migrar swap, confere a capacidade ativa mesmo sem confirmação interativa. Na migração, só desativa os swaps anteriores depois dessa checagem.
 6. Atualiza o `fstab` e recarrega as unidades do systemd quando aplicável.
-7. Persiste e tenta aplicar os ajustes de memória virtual. Não solicita reinício.
+7. Somente com `--tune`, persiste e tenta aplicar os ajustes de memória virtual. Não solicita reinício.
 
 ## Artefatos e alterações
 
 Arquivos modificados pelo script:
 
 - `/etc/fstab`
-- `/etc/sysctl.d/90-swap-script.conf`
+- `/etc/sysctl.d/90-swap-script.conf`, somente com `--tune` e se ainda não existir.
 
 O script preserva dono e permissões existentes do `fstab`. Se o arquivo dedicado de sysctl já contiver configuração diferente, não o sobrescreve.
 
@@ -200,7 +267,6 @@ Após a aplicação, valide o estado final com:
 swapon --show=NAME,TYPE,SIZE,USED,PRIO
 free -h
 findmnt --fstab --types swap --output SOURCE,OPTIONS
-sysctl vm.swappiness vm.vfs_cache_pressure vm.dirty_ratio vm.dirty_background_ratio
 sudo tail -n 50 /var/log/swap_script.log
 ```
 
@@ -208,12 +274,17 @@ Resultado esperado:
 
 - Se o script preservou um swap existente, a lista de dispositivos ativos e o `fstab` devem estar como antes.
 - Se houve provisionamento ou migração, o alvo deve constar nos swaps ativos e no `fstab`. O kernel pode mostrar o dispositivo real do zvol (por exemplo, `/dev/zd0`) em vez do alias em `/dev/zvol/`.
-- Se os ajustes foram aplicados, os valores lidos com `sysctl` devem ser os do arquivo dedicado. Para validar persistência, confira novamente após um reboot planejado. Outros arquivos de sysctl com maior precedência podem sobrescrevê-los no boot.
+- Se usou `--tune`, confira também os [valores efetivos e a persistência](#ajustes-opcionais-de-memória-virtual).
 
 ## Testes de regressão
 
+O GitHub Actions verifica a sintaxe Bash, roda o ShellCheck e executa a suíte de regressão em contêineres oficiais do Debian 12 e 13 e do Ubuntu 22.04, 24.04 e 26.04 LTS a cada push de branch e pull request. Os testes rodam sem root, sem rede e com acesso somente de leitura ao repositório.
+
+Para repetir as verificações localmente:
+
 ```bash
 bash -n swap.sh
+bash -n tests/swap-regression.sh
 shellcheck -x swap.sh tests/swap-regression.sh
 bash tests/swap-regression.sh
 ```
@@ -225,11 +296,13 @@ Execute sem `sudo`. Os testes usam fixtures e comandos simulados. Não ativam sw
 - O foco é criação e ajuste inicial de swap, não gerenciamento avançado de múltiplos dispositivos.
 - Redimensionar um `/swapfile` existente exige espaço para manter o antigo e preparar o novo. O caminho final é o mesmo: há uma breve desativação do arquivo anterior, que é preservado para rollback. Se qualquer interrupção de swap for inaceitável, planeje a troca manualmente.
 - O script não redimensiona zvols. Em Btrfs, um arquivo ativo restringe snapshots do subvolume que o contém.
-- O script altera parâmetros de memória virtual com valores definidos no próprio código; se o seu ambiente tiver política própria de tuning, revise esses valores antes de usar em produção.
 
 ## Observações operacionais
 
 - Quando o tamanho planejado é o tamanho alocado, a capacidade útil pode ser até uma página do kernel menor. Se a diferença for maior ou a capacidade exceder o plano, o script interrompe a operação sem persistir a troca e tenta recuperar o estado anterior.
+- Variações de uso durante a confirmação não invalidam o plano. Antes de cada `swapoff`, inclusive durante a recuperação, o script mede o uso novamente. Se não puder verificar os dados ou se o uso exceder `MemAvailable` mais o espaço livre contabilizado nos demais swaps, não chama `swapoff`. Reduza a carga de memória ou disponibilize outro swap antes de tentar de novo.
+- A capacidade lógica livre de um dispositivo zram, mesmo identificado sob outra camada de bloco, não é somada à RAM disponível: o zram armazena páginas comprimidas na própria RAM. Dispositivos de bloco que não puderem ser identificados também ficam fora dessa soma. [zram](https://docs.kernel.org/admin-guide/blockdev/zram.html)
+- `MemAvailable` é uma estimativa, não uma garantia: o kernel ainda pode recusar a desativação. O PSI em `/proc/pressure/memory` pode ajudar no diagnóstico, mas o script não o usa como limite, pois ele mede tempo de espera, não capacidade. [MemAvailable](https://docs.kernel.org/filesystems/proc.html) · [PSI](https://docs.kernel.org/accounting/psi.html)
 - Em hosts com ZFS, o backend de swap é `zvol`; não é usado `swapfile`.
 - Durante uma migração, se algum swap antigo não puder ser reativado no rollback, o script preserva o novo para manter capacidade de swap. Nessa situação, revise `swapon --show`, o `fstab` e os caminhos informados no erro antes de repetir a operação ou reiniciar.
 - O fluxo foi pensado para operação individual no host. Para automação em lote, o ideal é complementar com uma camada de orquestração e validação externa.

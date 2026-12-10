@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-SCRIPT_VERSION=1.6.1
+SCRIPT_VERSION=1.7.0
 LOG_FILE="/var/log/swap_script.log"
 FSTAB="/etc/fstab"
 SYSCTL_FILE="/etc/sysctl.d/90-swap-script.conf"
@@ -65,6 +65,7 @@ Uso: $0 [opções]
                       Com --size, também autoriza redimensionar o alvo sem perguntar.
   --allow-zvol-swap   Aceita o risco de criar, ativar ou migrar para swap em zvol.
                       Sem terminal, é exigido para essas operações.
+  --tune              Aplica os ajustes opcionais de memória virtual.
   --help              Exibe esta ajuda.
 EOF_HELP
 }
@@ -459,8 +460,9 @@ create_zvol() {
 
 install_staged_file() {
   installed_id=$(stat -c '%d:%i' -- "$staged_file") || error_exit "Falha ao identificar o arquivo de swap preparado."
-  mv -T --no-clobber -- "$staged_file" "$target" && [[ ! -e "$staged_file" ]] ||
+  if ! mv -T --no-clobber -- "$staged_file" "$target" || [[ -e "$staged_file" ]]; then
     error_exit "Não foi possível instalar o novo arquivo de swap: $target."
+  fi
   file_installed=true
 }
 
@@ -492,8 +494,60 @@ find_fstab_options() {
   return 1
 }
 
+can_count_other_swap() {
+  local device=$1 chain
+  is_block_device "$device" || return 0
+  chain=$(LC_ALL=C lsblk --inverse --raw --noheadings --output KNAME -- "$device" 2>/dev/null) || return 1
+  # A capacidade lógica do zram depende da mesma RAM que MemAvailable estima.
+  [[ -n "$chain" ]] && ! grep -qxE 'zram[0-9]+' <<< "$chain"
+}
+
+check_swapoff_memory() {
+  local target_device=$1 table line device size used extra available_kib
+  local target_used_kib=-1 other_free_kib=0
+
+  if ! table=$(LC_ALL=C swapon --show=NAME,SIZE,USED --bytes --raw --noheadings); then
+    log_msg red "Desativação de $target_device cancelada: não foi possível consultar o uso dos swaps ativos." >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    read -r device size used extra <<< "$line"
+    if [[ "$device" != /* || "$device" == *\\* || ! "$size" =~ ^[1-9][0-9]{0,17}$ ||
+          ! "$used" =~ ^(0|[1-9][0-9]{0,17})$ || -n "$extra" ]] || (( used > size )); then
+      log_msg red "Desativação de $target_device cancelada: dados de uso de swap inválidos." >&2
+      return 1
+    fi
+    # Compara em KiB, a mesma unidade de MemAvailable; o espaço do alvo não conta.
+    if same_device "$device" "$target_device"; then
+      target_used_kib=$(((used + 1023) / 1024))
+    elif (( used < size )) && can_count_other_swap "$device"; then
+      other_free_kib=$((other_free_kib + (size - used) / 1024))
+    fi
+  done <<< "$table"
+
+  if (( target_used_kib < 0 )); then
+    log_msg red "Desativação de $target_device cancelada: o alvo não consta no inventário de swaps ativos." >&2
+    return 1
+  fi
+  if (( target_used_kib == 0 )); then return 0; fi
+
+  if ! available_kib=$(awk '$1 == "MemAvailable:" && $3 == "kB" {print $2; exit}' "$MEMINFO") ||
+     [[ ! "$available_kib" =~ ^(0|[1-9][0-9]{0,15})$ ]]; then
+    log_msg red "Desativação de $target_device cancelada: não foi possível obter MemAvailable." >&2
+    return 1
+  fi
+  if (( target_used_kib > available_kib + other_free_kib )); then
+    log_msg red "Desativação de $target_device cancelada: capacidade estimada insuficiente para liberar $target_used_kib KiB em uso. RAM disponível: $available_kib KiB; livre contabilizado nos outros swaps: $other_free_kib KiB." >&2
+    log_msg yellow "Reduza a carga de memória ou disponibilize outro swap e tente novamente." >&2
+    return 1
+  fi
+  return 0
+}
+
 deactivate_old() {
   local device=$1 priority=$2 options=$3
+  check_swapoff_memory "$device" || exit 1
   off_devices+=("$device") off_priorities+=("$priority") off_options+=("$options")
   swapoff -- "$device" || error_exit "Falha ao desativar $device."
 }
@@ -556,8 +610,12 @@ rollback() {
         swapon "${swap_args[@]}" -- "$device" || { log_msg red "Não foi possível reativar $device." >&2; healthy=false; }
       done
       if [[ "$activation_started" == true ]]; then
-        if [[ "$healthy" != true ]] || { active_index "$target" >/dev/null && ! swapoff -- "$target"; }; then
+        if [[ "$healthy" != true ]]; then
           safe_to_remove=false
+        elif active_index "$target" >/dev/null; then
+          if ! check_swapoff_memory "$target" || ! swapoff -- "$target"; then
+            safe_to_remove=false
+          fi
         fi
       fi
     else
@@ -645,7 +703,7 @@ main() {
   local original_active='' original_priority='' work_dir='' staged_file='' fstab_changed=false
   local zvol_created=false zvol_guid='' file_installed=false installed_id=''
   local prepared_with_dd=false activation_started=false committed=false
-  local log_enabled=false
+  local log_enabled=false tune=false
   local -a active_devices active_sizes active_priorities foreign_fstab foreign_fstab_devices
   local -a foreign_fstab_options target_entries fstab_lines swap_args
   local -a old_devices=() old_priorities=() old_options=() off_devices=() off_priorities=() off_options=()
@@ -659,15 +717,17 @@ main() {
         shift ;;
       --replace-existing) replace=true ;;
       --allow-zvol-swap) allow_zvol_swap=true ;;
+      --tune) tune=true ;;
       --help) exibir_ajuda; return ;;
       *) error_exit "Opção inválida: $1. Consulte --help." ;;
     esac
     shift
   done
   require_root
-  for device in findmnt findfs swapon swapoff blkid lsblk mkswap stat mktemp cmp df awk flock sysctl; do
+  for device in findmnt findfs swapon swapoff blkid lsblk mkswap stat mktemp cmp df awk flock; do
     check_command "$device"
   done
+  if [[ "$tune" == true ]]; then check_command sysctl; fi
   umask 077
   [[ ! -L "$LOCK_FILE" && ( ! -e "$LOCK_FILE" || ( -f "$LOCK_FILE" && -O "$LOCK_FILE" ) ) ]] ||
     error_exit "Arquivo de bloqueio inválido: $LOCK_FILE."
@@ -802,6 +862,7 @@ main() {
   fi
 
   if [[ -n "$confirmation" ]]; then
+    # A ocupação varia durante a pergunta e só é verificada antes de swapoff.
     active_snapshot=$(declare -p active_devices active_sizes active_priorities)
     storage_snapshot=$(swap_plan_snapshot) || error_exit "Não foi possível verificar os arquivos ou volumes da troca."
     if [[ "$target_exists" == true && "$assess_target" == true ]]; then
@@ -930,7 +991,7 @@ main() {
       log_msg yellow "Não foi possível recarregar o systemd. Execute systemctl daemon-reload após verificar o fstab."
     fi
   fi
-  persist_tuning
+  if [[ "$tune" == true ]]; then persist_tuning; fi
   index=$(active_index "$target")
   log_msg green "Swap ativo em $target: $(display_size "${active_sizes[index]}"). Não é necessário reiniciar."
 }

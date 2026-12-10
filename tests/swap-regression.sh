@@ -37,6 +37,7 @@ setup() {
   lv2=$case_dir/dev/dm-1
   zvol=$ZVOL_DIR/rpool/swap
   active=$case_dir/active
+  usage=$case_dir/usage
   trace=$case_dir/trace
   alloc=107374182400
   filesystem=ext4
@@ -47,6 +48,11 @@ setup() {
   first_target_capacity=''
   target_capacity_after_off=''
   fail_show=false
+  fail_usage=false
+  lv_used_on_confirmation=''
+  fake_zram_backend=''
+  fail_block_identification=''
+  target_used_after_off=''
   fail_show_after_off=false
   fail_off=
   fail_on=
@@ -63,10 +69,10 @@ setup() {
   change_guid=false
   printf 'UUID=root / ext4 defaults 0 1\n# comentario\n\n' > "$FSTAB"
   printf 'quiet\n' > "$CMDLINE"
-  printf 'MemTotal: 2000000 kB\n' > "$MEMINFO"
+  printf 'MemTotal: 2000000 kB\nMemAvailable: 1048576 kB\n' > "$MEMINFO"
   printf '# manter esta configuracao\nvm.swappiness=42\n' > "$case_dir/etc/sysctl.conf"
   chmod 640 "$FSTAB"
-  touch -- "$active" "$trace" "$lv" "$lv2"
+  touch -- "$active" "$usage" "$trace" "$lv" "$lv2"
   : > "$case_dir/input"
 }
 
@@ -90,7 +96,18 @@ blkid() {
     echo swap
   fi
 }
-lsblk() { echo lvm; if [[ "$fake_crypt" == true ]]; then echo crypt; fi; echo disk; }
+lsblk() {
+  local device=${*: -1}
+  if [[ " $* " == *' --output KNAME '* ]]; then
+    [[ "$device" != "$fail_block_identification" ]] || return 1
+    printf '%s\n' "${device##*/}"
+    if [[ "$device" == "$fake_zram_backend" ]]; then echo zram0; fi
+  else
+    echo lvm
+    if [[ "$fake_crypt" == true ]]; then echo crypt; fi
+    echo disk
+  fi
+}
 df() { printf 'Avail\n%s\n' "$alloc"; }
 getconf() { printf '%s\n' "$kernel_page_size"; }
 udevadm() { :; }
@@ -155,6 +172,13 @@ zfs() {
 }
 
 swapon() {
+  if [[ "$1" == --show=NAME,SIZE,USED ]]; then
+    printf 'usage\n' >> "$trace"
+    [[ "$fail_usage" == false ]] || return 1
+    awk 'FILENAME == ARGV[1] { used[$1]=$2; next }
+         { print $1, $2, ($1 in used ? used[$1] : 0) }' "$usage" "$active" || return 1
+    return 0
+  fi
   if [[ "$1" == --show=* ]]; then
     printf 'list\n' >> "$trace"
     if [[ "$change_swap_on_recheck" == true && "$(grep -c '^list$' "$trace")" == 2 ]]; then
@@ -162,6 +186,9 @@ swapon() {
     fi
     if [[ "$resize_target_on_recheck" == true && "$(grep -c '^list$' "$trace")" == 2 ]]; then
       truncate -s 1M -- "$SWAP_FILE" || return 99
+    fi
+    if [[ -n "$lv_used_on_confirmation" && "$(grep -c '^list$' "$trace")" == 2 ]]; then
+      printf '%s %s\n' "$lv" "$lv_used_on_confirmation" >> "$usage"
     fi
     [[ "$fail_show" == false ]] || return 1
     if [[ "$fail_show_after_off" == true ]] && grep -q '^off ' "$trace"; then return 1; fi
@@ -206,7 +233,10 @@ swapoff() {
       print
     }
   ' "$active" > "$active.tmp"
-  command mv -- "$active.tmp" "$active"
+  command mv -- "$active.tmp" "$active" || return 99
+  if [[ "$device" == "$lv" && -n "$target_used_after_off" ]]; then
+    printf '%s %s\n' "$SWAP_FILE" "$target_used_after_off" >> "$usage"
+  fi
 }
 sysctl() {
   printf 'sysctl %s\n' "$*" >> "$trace"
@@ -272,6 +302,16 @@ assert_no_file() { [[ ! -e "$SWAP_FILE" ]] || fail "arquivo de swap não deveria
 assert_no_fstab_write() { cmp -s "$FSTAB" "$case_dir/original" || fail "fstab foi alterado"; }
 assert_no_swap_commands() { ! grep -Eq '^(on|off|fallocate|zfs (create|destroy)) ' "$trace" || fail "operação de swap inesperada"; }
 
+write_tuning_profile() {
+  cat > "$1" <<'EOF_TUNING'
+# Gerenciado pelo swap.sh
+vm.swappiness = 10
+vm.vfs_cache_pressure = 50
+vm.dirty_ratio = 15
+vm.dirty_background_ratio = 5
+EOF_TUNING
+}
+
 setup lvm-preservado
 set_lvs
 cp "$FSTAB" "$case_dir/original"
@@ -297,9 +337,8 @@ run 0 --size 08m
 grep -qF '/dev/mapper/vg-root / ext4' "$FSTAB" || fail "linha da raiz alterada"
 grep -qF "$SWAP_FILE 8384512 " "$active" || fail "arquivo não ativo"
 [[ "$(stat -c %a "$FSTAB")" == 640 && "$(stat -c %a "$SWAP_FILE")" == 600 ]] || fail "permissões"
-grep -qx 'vm.swappiness = 10' "$SYSCTL_FILE" || fail "sysctl não persistido"
-grep -qx 'vm.swappiness=42' "$case_dir/etc/sysctl.conf" || fail "sysctl.conf foi modificado"
-grep -q 'sysctl -p' "$trace" || fail "sysctl não aplicado"
+[[ ! -e "${SYSCTL_FILE%/*}" ]] || fail "criou configuração de sysctl sem --tune"
+! grep -q '^sysctl ' "$trace" || fail "executou sysctl sem --tune"
 
 setup primeira-execucao-tamanho-automatico
 printf 'MemTotal: 8388608 kB\n' > "$MEMINFO"
@@ -362,12 +401,13 @@ for resposta in nao enter eof; do
     enter) printf '\n' > "$case_dir/input" ;;
   esac
   cp "$FSTAB" "$case_dir/original"
-  run 0 --size 4G
+  run 0 --size 4G --tune
   grep -qF "$foreign_file: 2.00GiB (inativo; tamanho alocado; abaixo da referência)" "$case_dir/output" || fail "não mostrou o swap inativo"
   grep -qF 'Tamanho de referência pela RAM: 3.00GiB.' "$case_dir/output" || fail "não mostrou a referência"
   grep -qF "$SWAP_FILE (4.00GiB)" "$case_dir/output" || fail "não mostrou o tamanho solicitado"
   grep -qF 'Troca cancelada' "$case_dir/output" || fail "não confirmou o cancelamento"
   [[ ! -s "$active" && ! -e "$SYSCTL_FILE" ]] || fail "cancelamento alterou o sistema"
+  ! grep -q '^sysctl ' "$trace" || fail "aplicou ajustes após cancelar a troca"
   assert_no_swap_commands
   assert_no_file
   assert_no_fstab_write
@@ -713,6 +753,162 @@ grep -qF 'capacidade diferente da planejada' "$case_dir/output" || fail "não va
 [[ -f "$SWAP_FILE" && ! -s "$active" ]] || fail "não restaurou o estado inativo do alvo"
 assert_no_fstab_write
 
+setup swapoff-redimensionamento-memoria-insuficiente
+set_existing_file
+printf 'MemTotal: 2000000 kB\nMemAvailable: 1024 kB\n' > "$MEMINFO"
+printf '%s 4194304\n' "$SWAP_FILE" > "$usage"
+cp "$FSTAB" "$case_dir/original"
+run 1 --size 16M
+grep -qF 'capacidade estimada insuficiente' "$case_dir/output" || fail "não explicou o bloqueio"
+! grep -qxF "off $SWAP_FILE" "$trace" || fail "chamou swapoff com capacidade insuficiente"
+grep -qxF "$SWAP_FILE 8384512 5" "$active" || fail "não preservou o swap ativo"
+[[ "$(stat -c %s -- "$SWAP_FILE")" == 8388608 ]] || fail "alterou o arquivo antigo"
+assert_no_fstab_write
+
+setup swapoff-redimensionamento-com-ram-suficiente
+set_existing_file
+printf 'MemTotal: 2000000 kB\nMemAvailable: 4096 kB\n' > "$MEMINFO"
+printf '%s 4194304\n' "$SWAP_FILE" > "$usage"
+run 0 --size 16M
+grep -qxF "off $SWAP_FILE" "$trace" || fail "bloqueou desativação com RAM suficiente"
+grep -qxF "$SWAP_FILE 16773120 5" "$active" || fail "não redimensionou o swap"
+
+setup swapoff-sem-uso-dispensa-memavailable
+set_existing_file
+printf 'MemTotal: 2000000 kB\n' > "$MEMINFO"
+run 0 --size 16M
+grep -qxF "off $SWAP_FILE" "$trace" || fail "bloqueou desativação de swap sem uso"
+
+setup swapoff-sem-memavailable-com-swap-ocupado
+set_existing_file
+printf 'MemTotal: 2000000 kB\n' > "$MEMINFO"
+printf '%s 4194304\n' "$SWAP_FILE" > "$usage"
+run 1 --size 16M
+grep -qF 'não foi possível obter MemAvailable' "$case_dir/output" || fail "não explicou que a RAM disponível é desconhecida"
+! grep -q '^off ' "$trace" || fail "desativou sem conhecer MemAvailable"
+
+setup swapoff-uso-indisponivel
+set_existing_file
+fail_usage=true
+run 1 --size 16M
+grep -qF 'não foi possível consultar o uso dos swaps ativos' "$case_dir/output" || fail "não explicou falha no inventário de uso"
+! grep -q '^off ' "$trace" || fail "desativou sem validar o uso"
+
+setup swapoff-uso-invalido
+set_existing_file
+printf '%s 8384513\n' "$SWAP_FILE" > "$usage"
+run 1 --size 16M
+grep -qF 'dados de uso de swap inválidos' "$case_dir/output" || fail "não rejeitou uso maior que a capacidade"
+! grep -q '^off ' "$trace" || fail "desativou com dados de uso inválidos"
+
+setup swapoff-migracao-conta-o-novo-swap
+set_lvs
+printf 'MemTotal: 2000000 kB\nMemAvailable: 1024 kB\n' > "$MEMINFO"
+printf '%s 9433088\n' "$lv" > "$usage"
+run 0 --size 8M --replace-existing
+grep -qxF "off $lv" "$trace" || fail "não contou o novo swap na capacidade disponível"
+grep -qF "$SWAP_FILE 8384512 " "$active" || fail "não deixou o novo swap ativo"
+
+setup swapoff-nao-conta-espaco-ocupado-nos-demais
+set_lvs two
+printf 'MemTotal: 2000000 kB\nMemAvailable: 1024 kB\n' > "$MEMINFO"
+printf '%s 10485760\n%s 1073737728\n' "$lv" "$lv2" > "$usage"
+cp "$FSTAB" "$case_dir/original"
+run 1 --size 8M --replace-existing
+grep -qF 'RAM disponível: 1024 KiB; livre contabilizado nos outros swaps: 8188 KiB.' "$case_dir/output" || fail "calculou incorretamente a capacidade"
+! grep -qxF "off $lv" "$trace" || fail "contou a área ocupada no outro swap como livre"
+assert_old
+grep -qxF "$lv2 1073737728 8" "$active" || fail "não preservou o segundo swap"
+assert_no_file
+assert_no_fstab_write
+
+setup swapoff-nao-conta-capacidade-logica-do-zram
+set_lvs two
+fake_zram_backend=$lv2
+printf 'MemTotal: 2000000 kB\nMemAvailable: 1024 kB\n' > "$MEMINFO"
+printf '%s 16777216\n' "$lv" > "$usage"
+cp "$FSTAB" "$case_dir/original"
+run 1 --size 8M --replace-existing
+grep -qF 'capacidade estimada insuficiente' "$case_dir/output" || fail "contou zram como capacidade independente da RAM"
+! grep -qxF "off $lv" "$trace" || fail "desativou o LV com crédito indevido de zram"
+assert_old
+assert_no_fstab_write
+
+setup swapoff-nao-conta-dispositivo-nao-identificado
+set_lvs two
+fail_block_identification=$lv2
+printf 'MemTotal: 2000000 kB\nMemAvailable: 1024 kB\n' > "$MEMINFO"
+printf '%s 16777216\n' "$lv" > "$usage"
+run 1 --size 8M --replace-existing
+grep -qF 'capacidade estimada insuficiente' "$case_dir/output" || fail "contou área de dispositivo não identificado"
+! grep -qxF "off $lv" "$trace" || fail "desativou o LV com capacidade não verificável"
+assert_old
+
+setup swapoff-zram-nao-bloqueia-quando-ha-ram-suficiente
+set_lvs two
+fake_zram_backend=$lv2
+printf 'MemTotal: 2000000 kB\nMemAvailable: 16384 kB\n' > "$MEMINFO"
+printf '%s 16777216\n' "$lv" > "$usage"
+run 0 --size 8M --replace-existing
+grep -qxF "off $lv" "$trace" || fail "bloqueou desativação que cabe na RAM"
+grep -qxF "off $lv2" "$trace" || fail "não retirou o segundo swap"
+
+setup swapoff-uso-varia-com-capacidade-suficiente
+set_lvs
+fixture_interactive=true
+printf 's\n' > "$case_dir/input"
+printf 'MemTotal: 2000000 kB\nMemAvailable: 1024 kB\n' > "$MEMINFO"
+lv_used_on_confirmation=4194304
+run 0 --size 8M
+grep -qF '[s/N]' "$case_dir/output" || fail "não passou pela confirmação"
+grep -qxF "off $lv" "$trace" || fail "cancelou após uma variação normal no uso"
+
+setup swapoff-uso-atual-pode-bloquear-apos-confirmacao
+set_lvs
+fixture_interactive=true
+printf 's\n' > "$case_dir/input"
+printf 'MemTotal: 2000000 kB\nMemAvailable: 1024 kB\n' > "$MEMINFO"
+lv_used_on_confirmation=16777216
+cp "$FSTAB" "$case_dir/original"
+run 1 --size 8M
+grep -qF '[s/N]' "$case_dir/output" || fail "não passou pela confirmação"
+! grep -qF 'Os swaps ativos mudaram durante a confirmação' "$case_dir/output" ||
+  fail "tratou ocupação como mudança na configuração"
+grep -qF 'capacidade estimada insuficiente para liberar 16384 KiB' "$case_dir/output" ||
+  fail "não considerou o uso medido após a confirmação"
+! grep -qxF "off $lv" "$trace" || fail "usou o valor anterior à confirmação"
+assert_old
+assert_no_fstab_write
+
+setup swapoff-reavalia-antes-do-segundo-swap
+set_lvs two
+printf 'MemTotal: 2000000 kB\nMemAvailable: 0 kB\n' > "$MEMINFO"
+printf '%s 8384512\n%s 7340032\n' "$lv" "$lv2" > "$usage"
+target_used_after_off=8384512
+cp "$FSTAB" "$case_dir/original"
+run 1 --size 8M --replace-existing
+grep -qxF "off $lv" "$trace" || fail "não permitiu desativar o primeiro swap"
+! grep -qxF "off $lv2" "$trace" || fail "não reavaliou a capacidade antes da segunda desativação"
+grep -qF "Desativação de $lv2 cancelada: capacidade estimada insuficiente" "$case_dir/output" || fail "não explicou o bloqueio do segundo swap"
+grep -qxF "$lv 1073737728 7" "$active" || fail "não restaurou o primeiro swap com sua prioridade"
+grep -qxF "$lv2 1073737728 8" "$active" || fail "não preservou o segundo swap"
+assert_no_file
+assert_no_fstab_write
+
+setup swapoff-rollback-preserva-novo-swap-em-uso
+printf 'MemTotal: 2000000 kB\nMemAvailable: 0 kB\n' > "$MEMINFO"
+printf '%s 4194304\n' "$SWAP_FILE" > "$usage"
+fail_fstab_move=true
+cp "$FSTAB" "$case_dir/original"
+run 1 --size 8M --tune
+grep -qF 'capacidade estimada insuficiente' "$case_dir/output" || fail "não protegeu o swap na recuperação"
+grep -qF 'Rollback incompleto' "$case_dir/output" || fail "não avisou que o novo swap foi preservado"
+! grep -q '^off ' "$trace" || fail "tentou desativar durante rollback sem capacidade"
+grep -qF "$SWAP_FILE 8384512 " "$active" || fail "não preservou o novo swap ativo"
+[[ -f "$SWAP_FILE" && ! -e "$SYSCTL_FILE" ]] || fail "removeu o swap ativo ou persistiu ajustes"
+! grep -q '^sysctl ' "$trace" || fail "aplicou ajustes após falha no provisionamento"
+assert_no_fstab_write
+
 setup swapfile-redimensionado
 set_existing_file
 run 0 --size 16M
@@ -765,15 +961,38 @@ assert_no_file
 assert_no_fstab_write
 assert_no_swap_commands
 
+setup sysctl-anterior-intocado-sem-tune
+set_existing_file
+mkdir -p -- "${SYSCTL_FILE%/*}"
+write_tuning_profile "$SYSCTL_FILE"
+cp -- "$SYSCTL_FILE" "$case_dir/sysctl.original"
+cp -- "$case_dir/etc/sysctl.conf" "$case_dir/legacy.original"
+profile_id=$(stat -c '%d:%i:%a:%y:%z' -- "$SYSCTL_FILE")
+run 0
+cmp -s -- "$SYSCTL_FILE" "$case_dir/sysctl.original" || fail "perfil anterior foi alterado"
+[[ $(stat -c '%d:%i:%a:%y:%z' -- "$SYSCTL_FILE") == "$profile_id" ]] || fail "perfil anterior foi regravado"
+cmp -s -- "$case_dir/etc/sysctl.conf" "$case_dir/legacy.original" || fail "sysctl.conf foi modificado"
+! grep -q '^sysctl ' "$trace" || fail "reaplicou o perfil anterior sem --tune"
+
+setup sysctl-somente-com-tune
+write_tuning_profile "$case_dir/sysctl.expected"
+cp -- "$case_dir/etc/sysctl.conf" "$case_dir/legacy.original"
+run 0 --size 8M --tune
+cmp -s -- "$SYSCTL_FILE" "$case_dir/sysctl.expected" || fail "perfil não persistido"
+grep -qxF "sysctl -p $SYSCTL_FILE" "$trace" || fail "perfil não aplicado"
+cmp -s -- "$case_dir/etc/sysctl.conf" "$case_dir/legacy.original" || fail "sysctl.conf foi modificado"
+
 setup sysctl-falha-no-kernel
 fail_apply=true
-run 0 --size 8M
+run 0 --size 8M --tune
 grep -q 'nem todos os ajustes' "$case_dir/output" || fail "sucesso parcial não reportado"
+grep -qF "$SWAP_FILE 8384512 " "$active" || fail "falha no sysctl descartou o swap ativo"
 
 setup sysctl-admin-preservado
 mkdir -p "${SYSCTL_FILE%/*}"
 printf 'vm.swappiness=99\n' > "$SYSCTL_FILE"
-run 0 --size 8M
+run 0 --size 8M --tune
+grep -qF 'já existe com conteúdo diferente' "$case_dir/output" || fail "não avisou sobre a configuração do administrador"
 grep -qx 'vm.swappiness=99' "$SYSCTL_FILE" || fail "configuração do administrador foi sobrescrita"
 ! grep -q '^sysctl ' "$trace" || fail "arquivo do administrador não deve ser aplicado automaticamente"
 
