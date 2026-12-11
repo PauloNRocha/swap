@@ -22,6 +22,7 @@ Script em Bash para provisionar e ajustar SWAP em hosts Debian e Ubuntu. O fluxo
 - [Fluxo de execução](#fluxo-de-execução)
 - [Artefatos e alterações](#artefatos-e-alterações)
 - [Validação pós-execução](#validação-pós-execução)
+- [Recuperação manual](docs/recuperacao.md)
 - [Testes de regressão](#testes-de-regressão)
 - [Limitações](#limitações)
 - [Observações operacionais](#observações-operacionais)
@@ -323,7 +324,7 @@ Execute sem `sudo`. Os testes usam fixtures e comandos simulados. Não ativam sw
 - A capacidade lógica livre de um dispositivo zram, mesmo identificado sob outra camada de bloco, não é somada à RAM disponível: o zram armazena páginas comprimidas na própria RAM. Dispositivos de bloco que não puderem ser identificados também ficam fora dessa soma. [zram](https://docs.kernel.org/admin-guide/blockdev/zram.html)
 - `MemAvailable` é uma estimativa, não uma garantia: o kernel ainda pode recusar a desativação. O PSI em `/proc/pressure/memory` pode ajudar no diagnóstico, mas o script não o usa como limite, pois ele mede tempo de espera, não capacidade. [MemAvailable](https://docs.kernel.org/filesystems/proc.html) · [PSI](https://docs.kernel.org/accounting/psi.html)
 - Em hosts com ZFS, o backend de swap é `zvol`; não é usado `swapfile`.
-- Durante uma migração, se algum swap antigo não puder ser reativado no rollback, o script preserva o novo para manter capacidade de swap. Nessa situação, revise `swapon --show`, o `fstab` e os caminhos informados no erro antes de repetir a operação ou reiniciar.
+- Se a recuperação automática não concluir, não desative o swap novo nem reinicie sem conferir o estado ativo e o próximo boot. Veja o [guia de recuperação manual](docs/recuperacao.md).
 - O fluxo foi pensado para operação individual no host. Para automação em lote, o ideal é complementar com uma camada de orquestração e validação externa.
 
 ## Changelog
