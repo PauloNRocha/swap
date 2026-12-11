@@ -1,6 +1,6 @@
 # Provisionamento de SWAP para Debian e Ubuntu
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.7.0-blue.svg" alt="Versão">
+  <img src="https://img.shields.io/badge/version-1.8.0-blue.svg" alt="Versão">
   <img src="https://img.shields.io/badge/license-MIT-green.svg" alt="Licença">
   <img src="https://img.shields.io/badge/platform-Linux-lightgrey.svg" alt="Plataforma">
   <img src="https://img.shields.io/badge/shell-Bash-yellow.svg" alt="Shell">
@@ -17,10 +17,12 @@ Script em Bash para provisionar e ajustar SWAP em hosts Debian e Ubuntu. O fluxo
 - [Lógica de tamanho automático](#lógica-de-tamanho-automático)
 - [Pré-requisitos](#pré-requisitos)
 - [Operação](#operação)
+- [Simulação com `--dry-run`](#simulação-com---dry-run)
 - [Ajustes opcionais de memória virtual](#ajustes-opcionais-de-memória-virtual)
 - [Fluxo de execução](#fluxo-de-execução)
 - [Artefatos e alterações](#artefatos-e-alterações)
 - [Validação pós-execução](#validação-pós-execução)
+- [Recuperação manual](docs/recuperacao.md)
 - [Testes de regressão](#testes-de-regressão)
 - [Limitações](#limitações)
 - [Observações operacionais](#observações-operacionais)
@@ -141,6 +143,24 @@ sudo ./swap.sh --replace-existing --size 4G
 ```
 
 O modo de migração não é um redimensionador de LVM. Ele recusa swaps ativos sem entrada correspondente no `fstab`, unidades independentes do systemd e configurações detectadas de hibernação ou swap criptografado. Nesses casos, planeje a troca manualmente.
+
+### Simulação com `--dry-run`
+
+Use `--dry-run` para ver os swaps ativos, as entradas atuais do `fstab`, o backend, o tamanho planejado e as alterações propostas antes de aplicar:
+
+```bash
+sudo ./swap.sh --dry-run
+sudo ./swap.sh --dry-run --size 4G --tune
+sudo ./swap.sh --dry-run --replace-existing --size 4G
+```
+
+A simulação usa as mesmas regras de planejamento, sem pedir nem registrar autorização. No terminal, o plano indica as confirmações pendentes para migração, redimensionamento ou uso de zvol. Quando a migração também exige aceitar o risco do ZFS, a confirmação da execução real cobre as duas decisões. Sem terminal e sem `--replace-existing`, um swap externo continua preservado. Criar, ativar ou deixar apenas um zvol de swap sem terminal exige `--allow-zvol-swap`; sem essa opção, o plano indica o bloqueio.
+
+A simulação verifica o que pode ser consultado sem aplicar mudanças, como a configuração existente, as proteções de migração e o espaço livre no momento. Não adquire o bloqueio, não cria áreas de swap, não ativa nem desativa swap e não grava `fstab`, sysctl, backups ou logs.
+
+**O plano descreve o estado observado naquele momento e não garante que a execução real terá sucesso.** O estado do sistema pode mudar entre a consulta e a aplicação. A alocação, o mapeamento em Btrfs, a ativação, a capacidade útil e a memória disponível antes de cada `swapoff` só são confirmados na execução real.
+
+A saída `0` indica que o plano foi exibido ou que a configuração seria preservada. Uma proteção que impede a operação, como espaço insuficiente, encerra com erro. Depois de revisar o plano, execute novamente sem `--dry-run` para aplicar, com as opções e autorizações necessárias.
 
 ### Swap em ZFS
 
@@ -304,7 +324,7 @@ Execute sem `sudo`. Os testes usam fixtures e comandos simulados. Não ativam sw
 - A capacidade lógica livre de um dispositivo zram, mesmo identificado sob outra camada de bloco, não é somada à RAM disponível: o zram armazena páginas comprimidas na própria RAM. Dispositivos de bloco que não puderem ser identificados também ficam fora dessa soma. [zram](https://docs.kernel.org/admin-guide/blockdev/zram.html)
 - `MemAvailable` é uma estimativa, não uma garantia: o kernel ainda pode recusar a desativação. O PSI em `/proc/pressure/memory` pode ajudar no diagnóstico, mas o script não o usa como limite, pois ele mede tempo de espera, não capacidade. [MemAvailable](https://docs.kernel.org/filesystems/proc.html) · [PSI](https://docs.kernel.org/accounting/psi.html)
 - Em hosts com ZFS, o backend de swap é `zvol`; não é usado `swapfile`.
-- Durante uma migração, se algum swap antigo não puder ser reativado no rollback, o script preserva o novo para manter capacidade de swap. Nessa situação, revise `swapon --show`, o `fstab` e os caminhos informados no erro antes de repetir a operação ou reiniciar.
+- Se a recuperação automática não concluir, não desative o swap novo nem reinicie sem conferir o estado ativo e o próximo boot. Veja o [guia de recuperação manual](docs/recuperacao.md).
 - O fluxo foi pensado para operação individual no host. Para automação em lote, o ideal é complementar com uma camada de orquestração e validação externa.
 
 ## Changelog
