@@ -2,9 +2,12 @@
 
 ## [Não lançado]
 
+## [1.8.0] - 2026-12-11
+
 ### Adicionado
 
-- Opção `--dry-run` para consultar o estado atual e simular o plano de swap, `fstab` e `--tune` sem aplicar mudanças, criar backups ou gravar logs.
+- Opção `--dry-run` para consultar o estado atual e simular o plano de swap, `fstab` e `--tune` sem aplicar mudanças, criar backups ou gravar logs. A simulação indica as autorizações pendentes, sem concedê-las.
+- Guia de recuperação manual para diagnosticar falhas, identificar backups e arquivos preservados, recuperar o swap sem desativar uma área ainda necessária e validar o `fstab` antes de reiniciar.
 
 ## [1.7.0] - 2026-12-10
 
