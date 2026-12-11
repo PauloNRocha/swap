@@ -2,6 +2,10 @@
 
 ## [Não lançado]
 
+### Adicionado
+
+- Opção `--dry-run` para consultar o estado atual e simular o plano de swap, `fstab` e `--tune` sem aplicar mudanças, criar backups ou gravar logs.
+
 ## [1.7.0] - 2026-12-10
 
 ### Adicionado

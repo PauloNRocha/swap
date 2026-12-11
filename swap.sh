@@ -66,6 +66,7 @@ Uso: $0 [opções]
   --allow-zvol-swap   Aceita o risco de criar, ativar ou migrar para swap em zvol.
                       Sem terminal, é exigido para essas operações.
   --tune              Aplica os ajustes opcionais de memória virtual.
+  --dry-run           Mostra o plano sem aplicar mudanças ou pedir confirmação.
   --help              Exibe esta ajuda.
 EOF_HELP
 }
@@ -116,10 +117,21 @@ same_device() {
 }
 
 resolve_source() {
-  local source=$1
+  local source=$1 config=${BLKID_CONF:-/etc/blkid.conf}
   case "$source" in
     /*) printf '%s\n' "$source" ;;
-    UUID=*|LABEL=*|PARTUUID=*|PARTLABEL=*) findfs "$source" 2>/dev/null ;;
+    UUID=*|LABEL=*|PARTUUID=*|PARTLABEL=*)
+      if [[ "${dry_run:-false}" == true ]]; then
+        # A resolução de tags pode atualizar o cache ou notificar o udev.
+        BLKID_FILE=/dev/null BLKID_CONF=/dev/fd/3 findfs "$source" 2>/dev/null 3< <(
+          printf 'SEND_UEVENT=not\nCACHE_FILE=/dev/null\n'
+          if [[ -f "$config" && -r "$config" ]]; then
+            sed -nE 's/^[[:blank:]]*(EVALUATE=.*)/\1/p' "$config"
+          fi
+        )
+      else
+        findfs "$source" 2>/dev/null
+      fi ;;
     *) return 1 ;;
   esac
 }
@@ -552,38 +564,40 @@ deactivate_old() {
   swapoff -- "$device" || error_exit "Falha ao desativar $device."
 }
 
-prepare_fstab() {
+render_fstab() {
   local line _source _mount type _rest index target_index found=false keep
+  for index in "${!fstab_lines[@]}"; do
+    line=${fstab_lines[index]}
+    if [[ ! "$line" =~ ^[[:space:]]*($|\#) ]]; then
+      read -r _source _mount type _rest <<< "$line"
+      if [[ "$type" == swap ]]; then
+        keep=false
+        for target_index in "${target_entries[@]}"; do
+          if [[ "$index" == "$target_index" ]]; then
+            keep=true
+            break
+          fi
+        done
+        if [[ "$keep" == true && "$found" == false ]]; then
+          printf '%s\n' "$line"
+          found=true
+          continue
+        fi
+        [[ "$replace" == true || "$keep" == true ]] && continue
+      fi
+    fi
+    printf '%s\n' "$line"
+  done
+  if [[ "$found" == false ]]; then
+    printf '%s none swap sw 0 0\n' "$target"
+  fi
+}
+
+prepare_fstab() {
   fstab_tmp=$(mktemp -- "${FSTAB}.swap.XXXXXX") || error_exit "Falha ao preparar o fstab."
   cp --attributes-only --preserve=all -- "$FSTAB" "$fstab_tmp" ||
     error_exit "Falha ao preservar os metadados do fstab."
-  {
-    for index in "${!fstab_lines[@]}"; do
-      line=${fstab_lines[index]}
-      if [[ ! "$line" =~ ^[[:space:]]*($|\#) ]]; then
-        read -r _source _mount type _rest <<< "$line"
-        if [[ "$type" == swap ]]; then
-          keep=false
-          for target_index in "${target_entries[@]}"; do
-            if [[ "$index" == "$target_index" ]]; then
-              keep=true
-              break
-            fi
-          done
-          if [[ "$keep" == true && "$found" == false ]]; then
-            printf '%s\n' "$line"
-            found=true
-            continue
-          fi
-          [[ "$replace" == true || "$keep" == true ]] && continue
-        fi
-      fi
-      printf '%s\n' "$line"
-    done
-    if [[ "$found" == false ]]; then
-      printf '%s none swap sw 0 0\n' "$target"
-    fi
-  } > "$fstab_tmp"
+  render_fstab > "$fstab_tmp"
   if cmp -s -- "$fstab_tmp" "$FSTAB"; then
     rm -f -- "$fstab_tmp"
     fstab_tmp=
@@ -663,8 +677,8 @@ rollback() {
   exit "$rc"
 }
 
-persist_tuning() {
-  local contents tmp
+configure_tuning() {
+  local preview=$1 contents tmp create=false
   contents=$'# Gerenciado pelo swap.sh\nvm.swappiness = 10\nvm.vfs_cache_pressure = 50\nvm.dirty_ratio = 15\nvm.dirty_background_ratio = 5'
   if [[ -L "$SYSCTL_FILE" || ( -e "$SYSCTL_FILE" && ! -f "$SYSCTL_FILE" ) ]]; then
     log_msg yellow "Ajustes não aplicados: $SYSCTL_FILE não é um arquivo regular."
@@ -676,6 +690,18 @@ persist_tuning() {
       return
     fi
   else
+    create=true
+  fi
+  if [[ "$preview" == true ]]; then
+    if [[ "$create" == true ]]; then
+      log_msg blue "Criar $SYSCTL_FILE e tentar aplicar os ajustes após configurar o swap:"
+    else
+      log_msg blue "Reutilizar $SYSCTL_FILE e tentar reaplicar os ajustes após configurar o swap:"
+    fi
+    printf '%s\n' "$contents"
+    return
+  fi
+  if [[ "$create" == true ]]; then
     if ! { mkdir -p -- "${SYSCTL_FILE%/*}" &&
            tmp=$(mktemp -- "${SYSCTL_FILE}.XXXXXX") &&
            printf '%s\n' "$contents" > "$tmp" &&
@@ -694,6 +720,85 @@ persist_tuning() {
   fi
 }
 
+show_fstab_swaps() {
+  printf '%s\n' "$1" | awk '$1 !~ /^#/ && $3 == "swap" {print "  " $0; found=1} END {if (!found) print "  (nenhuma)"}'
+}
+
+show_dry_run_inventory() {
+  local index backend=swapfile
+  if [[ "$fs_type" == zfs ]]; then backend=zvol; fi
+  log_msg blue "Backend: $backend ($fs_type). Alvo: $target."
+  log_msg blue 'Swaps ativos no momento (capacidade útil):'
+  for index in "${!active_devices[@]}"; do
+    log_msg blue "  ${active_devices[index]}: $(display_size "${active_sizes[index]}") (prioridade ${active_priorities[index]})"
+  done
+  if (( ${#active_devices[@]} == 0 )); then log_msg blue '  (nenhum)'; fi
+  log_msg blue "Entradas de swap atuais em $FSTAB:"
+  show_fstab_swaps "${original_fstab%.}"
+}
+
+show_dry_run_plan() {
+  local current='' device proposed_fstab
+  if [[ "$target_exists" == true ]]; then
+    current=$(swap_capacity "$target") || current=
+    log_msg blue "Tamanho atual do alvo: $(display_size "$current")."
+  fi
+  log_msg blue "Tamanho planejado: $(display_size "${planned_bytes:-$current}")."
+  if [[ -n "$authorization_error" ]]; then
+    log_msg yellow 'Plano bloqueado sem --allow-zvol-swap; as operações abaixo são apenas informativas.'
+  fi
+  if [[ -n "$confirmation" ]]; then
+    log_msg yellow "Confirmação necessária na execução real: $question"
+    if [[ "$confirmation" == migrate && "$fs_type" == zfs && "$allow_zvol_swap" == false ]]; then
+      log_msg yellow 'A confirmação da migração também inclui a aceitação do risco de usar swap em zvol.'
+    fi
+  fi
+  if [[ "$provision" == true ]]; then
+    log_msg blue 'Espaço para alocação verificado no momento da consulta.'
+    if [[ "$fs_type" == zfs ]]; then
+      log_msg blue "Criar e inicializar o zvol $dataset."
+    elif [[ "$target_exists" == true ]]; then
+      log_msg blue "Redimensionar $target preparando um novo arquivo e preservando o anterior até concluir a troca."
+      if [[ -n "$original_active" ]]; then
+        log_msg blue "Desativar $original_active antes de ativar o novo arquivo."
+      fi
+    else
+      log_msg blue "Criar e inicializar o arquivo $target."
+    fi
+    if [[ "$fs_type" == btrfs ]]; then log_msg blue 'Preparar o arquivo com NOCOW e verificar seu mapeamento.'; fi
+  fi
+  if [[ "$activate_target" == true ]]; then
+    log_msg blue "Ativar $target e confirmar a ativação."
+  else
+    log_msg blue "Manter $original_active ativo, sem redimensionar."
+  fi
+  if [[ -n "$planned_bytes" ]]; then log_msg blue 'Conferir a capacidade útil informada pelo kernel com o tamanho planejado.'; fi
+  if [[ "$migrate" == true ]]; then
+    log_msg blue 'Migrar a configuração para o alvo sem remover arquivos ou volumes externos.'
+    for device in "${old_devices[@]}"; do
+      log_msg blue "  Desativar $device após verificar o alvo."
+    done
+  fi
+  proposed_fstab=$(render_fstab && printf .)
+  if [[ "$proposed_fstab" != "$original_fstab" ]]; then
+    log_msg blue "Fazer backup e atualizar $FSTAB. Entradas de swap resultantes:"
+    show_fstab_swaps "${proposed_fstab%.}"
+    if [[ -d "$SYSTEMD_DIR" ]]; then log_msg blue 'Recarregar as unidades do systemd.'; fi
+  else
+    log_msg blue "Manter $FSTAB sem alterações."
+  fi
+  if [[ "$tune" == true ]]; then
+    configure_tuning true
+  else
+    log_msg blue 'Manter os ajustes de memória virtual (--tune não solicitado).'
+  fi
+  log_msg blue "A execução real tenta registrar a operação em $LOG_FILE."
+  log_msg yellow 'Só na execução real: adquirir o bloqueio, confirmar o resultado da alocação, da ativação e das gravações aplicáveis.'
+  if (( ${#old_devices[@]} )) || [[ "$provision" == true && -n "$original_active" ]]; then
+    log_msg yellow 'O uso de swap e a RAM disponível serão reavaliados imediatamente antes de cada swapoff, inclusive na recuperação.'
+  fi
+}
+
 main() {
   local custom_size='' replace=false allow_zvol_swap=false size='' size_bytes allocated page_size index device options
   local interactive=false migrate=false confirmation='' question recommendation recommended_bytes
@@ -702,8 +807,8 @@ main() {
   local fs_type target pool='' dataset='' target_exists original_fstab fstab_tmp='' fstab_backup=''
   local original_active='' original_priority='' work_dir='' staged_file='' fstab_changed=false
   local zvol_created=false zvol_guid='' file_installed=false installed_id=''
-  local prepared_with_dd=false activation_started=false committed=false
-  local log_enabled=false tune=false
+  local prepared_with_dd=false activate_target=false activation_started=false committed=false
+  local log_enabled=false tune=false dry_run=false authorization_error=''
   local -a active_devices active_sizes active_priorities foreign_fstab foreign_fstab_devices
   local -a foreign_fstab_options target_entries fstab_lines swap_args
   local -a old_devices=() old_priorities=() old_options=() off_devices=() off_priorities=() off_options=()
@@ -718,6 +823,7 @@ main() {
       --replace-existing) replace=true ;;
       --allow-zvol-swap) allow_zvol_swap=true ;;
       --tune) tune=true ;;
+      --dry-run) dry_run=true ;;
       --help) exibir_ajuda; return ;;
       *) error_exit "Opção inválida: $1. Consulte --help." ;;
     esac
@@ -728,11 +834,15 @@ main() {
     check_command "$device"
   done
   if [[ "$tune" == true ]]; then check_command sysctl; fi
-  umask 077
-  [[ ! -L "$LOCK_FILE" && ( ! -e "$LOCK_FILE" || ( -f "$LOCK_FILE" && -O "$LOCK_FILE" ) ) ]] ||
-    error_exit "Arquivo de bloqueio inválido: $LOCK_FILE."
-  exec 9>>"$LOCK_FILE"
-  flock -n 9 || error_exit "Outra execução de swap.sh está em andamento."
+  if [[ "$dry_run" == true ]]; then
+    log_msg blue 'Simulação (--dry-run): não altera a configuração do sistema.'
+  else
+    umask 077
+    [[ ! -L "$LOCK_FILE" && ( ! -e "$LOCK_FILE" || ( -f "$LOCK_FILE" && -O "$LOCK_FILE" ) ) ]] ||
+      error_exit "Arquivo de bloqueio inválido: $LOCK_FILE."
+    exec 9>>"$LOCK_FILE"
+    flock -n 9 || error_exit "Outra execução de swap.sh está em andamento."
+  fi
   if [[ -t 1 && -z "${NO_COLOR-}" ]]; then
     exibir_banner
   else
@@ -744,6 +854,7 @@ main() {
   [[ -f "$FSTAB" && ! -L "$FSTAB" ]] || error_exit "O fstab deve ser um arquivo regular, sem link simbólico."
   original_fstab=$(read_fstab) || error_exit "Não foi possível ler o fstab."
   read_active_swaps || error_exit "Não foi possível inventariar os swaps ativos; nenhuma alteração realizada."
+  if [[ "$dry_run" == true ]]; then show_dry_run_inventory; fi
   analyze_fstab
   for index in "${!active_devices[@]}"; do
     device=${active_devices[index]}
@@ -761,6 +872,7 @@ main() {
     if [[ "$replace" == false ]]; then
       if [[ "$interactive" == false ]]; then
         log_msg yellow "Swap existente preservado. Para migrar um swap do fstab sem terminal, use --replace-existing após revisar a configuração."
+        if [[ "$dry_run" == true ]]; then log_msg blue 'Nenhuma alteração planejada sem autorização de migração.'; fi
         return 0
       fi
       confirmation=migrate
@@ -847,7 +959,8 @@ main() {
     planned_tolerance=$page_size
   fi
 
-  if [[ "$fs_type" == zfs && ( -z "$original_active" || "$migrate" == true ) ]]; then
+  if [[ -z "$original_active" || "$provision" == true ]]; then activate_target=true; fi
+  if [[ "$fs_type" == zfs && ( "$activate_target" == true || "$migrate" == true ) ]]; then
     log_msg yellow "AVISO: swap em zvol pode travar o Linux sob pressão de memória, mesmo com as opções recomendadas."
     log_msg yellow "O ZFS pode precisar de memória para gravar no zvol enquanto o kernel tenta liberar memória usando o swap."
     log_msg yellow "Prefira uma partição de swap fora do ZFS."
@@ -855,9 +968,12 @@ main() {
       log_msg yellow "Após a migração, o zvol será o único swap configurado."
     fi
     if [[ "$allow_zvol_swap" == false ]]; then
-      [[ "$interactive" == true ]] ||
-        error_exit "Sem terminal, criar, ativar ou migrar para swap em zvol exige --allow-zvol-swap. Nenhum swap foi alterado."
-      if [[ -z "$confirmation" ]]; then confirmation=zvol; fi
+      if [[ "$interactive" == false ]]; then
+        authorization_error='Sem terminal, criar, ativar ou migrar para swap em zvol exige --allow-zvol-swap. Nenhum swap foi alterado.'
+        [[ "$dry_run" == true ]] || error_exit "$authorization_error"
+      elif [[ -z "$confirmation" ]]; then
+        confirmation=zvol
+      fi
     fi
   fi
 
@@ -885,22 +1001,30 @@ main() {
     else
       question='Deseja continuar com swap em zvol?'
     fi
-    if ! confirm_change "$question"; then
-      log_msg yellow "Troca cancelada. Swap existente preservado."
-      return 0
+    if [[ "$dry_run" == false ]]; then
+      if ! confirm_change "$question"; then
+        log_msg yellow "Troca cancelada. Swap existente preservado."
+        return 0
+      fi
+      [[ "$(read_fstab)" == "$original_fstab" ]] ||
+        error_exit "O fstab foi alterado durante a confirmação. Execute novamente."
+      read_active_swaps || error_exit "Não foi possível verificar os swaps após a confirmação."
+      [[ "$(declare -p active_devices active_sizes active_priorities)" == "$active_snapshot" ]] ||
+        error_exit "Os swaps ativos mudaram durante a confirmação. Execute novamente."
+      inspect_target
+      current_snapshot=$(swap_plan_snapshot) || error_exit "Não foi possível revalidar os arquivos ou volumes da troca."
+      [[ "$current_snapshot" == "$storage_snapshot" ]] ||
+        error_exit "O arquivo ou volume de swap mudou durante a confirmação. Execute novamente."
+      if [[ "$migrate" == true || "$confirmation" == resize ]]; then migration_guards; fi
+      if [[ "$provision" == true ]]; then check_space; fi
     fi
-    [[ "$(read_fstab)" == "$original_fstab" ]] ||
-      error_exit "O fstab foi alterado durante a confirmação. Execute novamente."
-    read_active_swaps || error_exit "Não foi possível verificar os swaps após a confirmação."
-    [[ "$(declare -p active_devices active_sizes active_priorities)" == "$active_snapshot" ]] ||
-      error_exit "Os swaps ativos mudaram durante a confirmação. Execute novamente."
-    inspect_target
-    current_snapshot=$(swap_plan_snapshot) || error_exit "Não foi possível revalidar os arquivos ou volumes da troca."
-    [[ "$current_snapshot" == "$storage_snapshot" ]] ||
-      error_exit "O arquivo ou volume de swap mudou durante a confirmação. Execute novamente."
-    if [[ "$migrate" == true || "$confirmation" == resize ]]; then migration_guards; fi
-    if [[ "$provision" == true ]]; then check_space; fi
     if [[ "$confirmation" == migrate ]]; then replace=true; fi
+  fi
+
+  if [[ "$dry_run" == true ]]; then
+    show_dry_run_plan
+    [[ -z "$authorization_error" ]] || error_exit "$authorization_error"
+    return 0
   fi
 
   if [[ ! -L "$LOG_FILE" && ( ! -e "$LOG_FILE" || -f "$LOG_FILE" ) ]] &&
@@ -930,7 +1054,7 @@ main() {
     install_staged_file
   fi
 
-  if [[ -z "$original_active" || "$provision" == true ]]; then
+  if [[ "$activate_target" == true ]]; then
     activation_started=true
     activation_args "$target_options" "$original_priority"
     local swapon_error
@@ -991,7 +1115,7 @@ main() {
       log_msg yellow "Não foi possível recarregar o systemd. Execute systemctl daemon-reload após verificar o fstab."
     fi
   fi
-  if [[ "$tune" == true ]]; then persist_tuning; fi
+  if [[ "$tune" == true ]]; then configure_tuning false; fi
   index=$(active_index "$target")
   log_msg green "Swap ativo em $target: $(display_size "${active_sizes[index]}"). Não é necessário reiniciar."
 }

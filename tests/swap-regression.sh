@@ -79,7 +79,16 @@ setup() {
 require_root() { :; }
 interactive_terminal() { [[ "$fixture_interactive" == true ]]; }
 findmnt() { case "$*" in *FSTYPE) echo "$filesystem";; *SOURCE) echo 'rpool/ROOT/debian';; *) return 99;; esac; }
-findfs() { case "$1" in UUID=lv) echo "$lv";; UUID=lv2) echo "$lv2";; *) return 1;; esac; }
+findfs() {
+  local config
+  if [[ "${dry_run:-false}" == true ]]; then
+    [[ "${BLKID_FILE:-}" == /dev/null && "${BLKID_CONF:-}" == /dev/fd/3 ]] || return 99
+    config=$(cat -- "$BLKID_CONF") || return 99
+    if ! grep -qx 'SEND_UEVENT=not' <<< "$config" || ! grep -qx 'CACHE_FILE=/dev/null' <<< "$config"; then return 99; fi
+    printf 'findfs dry %s\n' "$1" >> "$trace"
+  fi
+  case "$1" in UUID=lv) echo "$lv";; UUID=lv2) echo "$lv2";; *) return 1;; esac
+}
 is_block_device() { [[ "$1" == "$lv" || "$1" == "$lv2" || ( "$1" == "$zvol" && -f "$zvol" ) ]]; }
 blockdev() {
   [[ "$1" == --getsize64 ]] || return 99
@@ -310,6 +319,22 @@ vm.vfs_cache_pressure = 50
 vm.dirty_ratio = 15
 vm.dirty_background_ratio = 5
 EOF_TUNING
+}
+
+fixture_state() {
+  find "$case_dir" -mindepth 1 ! -path "$trace" ! -path "$case_dir/output" \
+    -printf '%P\t%y\t%i\t%m\t%s\t%T@\t%C@\n' | LC_ALL=C sort
+}
+
+run_dry() {
+  local expected=$1 before
+  shift
+  before=$(fixture_state)
+  run "$expected" --dry-run "$@"
+  [[ $(fixture_state) == "$before" ]] || fail "a simulação alterou arquivos ou diretórios"
+  assert_no_swap_commands
+  ! grep -Eq '^(dd |mkswap |btrfs |sysctl |systemctl daemon-reload)' "$trace" || fail "comando de escrita na simulação"
+  ! grep -qF '[s/N]' "$case_dir/output" || fail "a simulação pediu uma confirmação"
 }
 
 setup lvm-preservado
@@ -1225,4 +1250,128 @@ done
 setup argumento-ausente
 run 1 --size
 [[ ! -s "$trace" ]] || fail "argumento ausente chegou a executar comandos"
+
+setup dry-run-criacao-automatica
+printf 'MemTotal: 8388608 kB\n' > "$MEMINFO"
+run_dry 0
+grep -qF 'Backend: swapfile (ext4)' "$case_dir/output" || fail "backend incorreto"
+grep -qF 'Tamanho planejado: 6.00GiB' "$case_dir/output" || fail "não usou o tamanho automático"
+grep -qF "Criar e inicializar o arquivo $SWAP_FILE" "$case_dir/output" || fail "não mostrou a criação"
+grep -qF "  $SWAP_FILE none swap sw 0 0" "$case_dir/output" || fail "não mostrou a entrada planejada"
+grep -qF 'Manter os ajustes de memória virtual' "$case_dir/output" || fail "não informou que o sysctl seria preservado"
+
+setup dry-run-tune-com-lock-ocupado
+mkdir -p "$SYSTEMD_DIR"
+printf 'registro anterior\n' > "$LOG_FILE"
+exec 8>"$LOCK_FILE"
+flock -n 8
+run_dry 0 --size 8M --tune
+exec 8>&-
+grep -qF "Criar $SYSCTL_FILE" "$case_dir/output" || fail "não mostrou a criação do perfil"
+grep -qx 'vm.swappiness = 10' "$case_dir/output" || fail "não mostrou os valores do perfil"
+grep -qF 'Recarregar as unidades do systemd' "$case_dir/output" || fail "omitiu o recarregamento planejado"
+
+for profile in identico personalizado link; do
+  setup "dry-run-tune-$profile"
+  set_existing_file
+  mkdir -p -- "${SYSCTL_FILE%/*}"
+  case "$profile" in
+    identico) write_tuning_profile "$SYSCTL_FILE" ;;
+    personalizado) printf 'vm.swappiness = 42\n' > "$SYSCTL_FILE" ;;
+    link) ln -s -- "$case_dir/etc/sysctl.conf" "$SYSCTL_FILE" ;;
+  esac
+  run_dry 0 --tune
+  grep -qF "Manter $FSTAB sem alterações" "$case_dir/output" || fail "planejou regravar um fstab adequado"
+  case "$profile" in
+    identico) grep -qF "Reutilizar $SYSCTL_FILE" "$case_dir/output" || fail "omitiu a reaplicação do perfil" ;;
+    personalizado) grep -qF 'já existe com conteúdo diferente' "$case_dir/output" || fail "não preservou o perfil personalizado" ;;
+    link) grep -qF 'não é um arquivo regular' "$case_dir/output" || fail "não preservou o link de sysctl" ;;
+  esac
+done
+
+setup dry-run-migracao-e-fstab
+set_existing_file
+printf 'UUID=lv none swap sw,pri=7 0 0\n%s none swap sw,pri=2 0 0\n' "$SWAP_FILE" >> "$FSTAB"
+printf '%s 1073737728 7\n' "$lv" >> "$active"
+fixture_interactive=true
+printf 's\n' > "$case_dir/input"
+run_dry 0 --size 8M
+grep -qx 'findfs dry UUID=lv' "$trace" || fail "não resolveu o UUID com cache e uevent desativados"
+grep -qF 'Confirmação necessária na execução real: Deseja substituir' "$case_dir/output" || fail "não sinalizou a confirmação"
+grep -qF "Desativar $lv após verificar o alvo" "$case_dir/output" || fail "não mostrou o LV a desativar"
+planned_entries=$(awk '/Entradas de swap resultantes:/{found=1;next} found && /^  /{print substr($0,3);next} found{exit}' "$case_dir/output")
+[[ "$planned_entries" == "$SWAP_FILE none swap sw,pri=5 0 0" ]] || fail "plano não preservou opções do alvo ou não removeu duplicatas"
+run 0 --size 8M > /dev/null
+[[ $(awk '$1 !~ /^#/ && $3 == "swap"' "$FSTAB") == "$planned_entries" ]] || fail "o fstab aplicado divergiu do plano"
+
+setup dry-run-migracao-sem-autorizacao
+set_lvs
+run_dry 0 --size 8M --tune
+grep -qF 'Nenhuma alteração planejada sem autorização de migração' "$case_dir/output" || fail "simulou migração sem autorização"
+! grep -qF "$SYSCTL_FILE" "$case_dir/output" || fail "simulou tuning em operação preservada"
+
+setup dry-run-redimensionamento
+set_existing_file
+fixture_interactive=true
+fail_usage=true
+run_dry 0 --size 16M
+grep -qF 'Tamanho planejado: 16.00MiB' "$case_dir/output" || fail "omitiu o novo tamanho"
+grep -qF 'Confirmação necessária na execução real: Deseja redimensionar' "$case_dir/output" || fail "não indicou que o redimensionamento depende de confirmação"
+grep -qF "Desativar $SWAP_FILE antes de ativar o novo arquivo" "$case_dir/output" || fail "não mostrou a ordem do redimensionamento"
+grep -qF 'antes de cada swapoff' "$case_dir/output" || fail "não explicou quando a memória é revalidada"
+! grep -qx usage "$trace" || fail "tentou prever o resultado da checagem de memória"
+
+setup dry-run-btrfs-nocow
+filesystem=btrfs
+run_dry 0 --size 8M
+grep -qF 'Backend: swapfile (btrfs)' "$case_dir/output" || fail "não identificou Btrfs"
+grep -qF 'NOCOW e verificar seu mapeamento' "$case_dir/output" || fail "omitiu a verificação exclusiva da execução real"
+
+setup dry-run-zfs-sem-autorizacao
+filesystem=zfs
+run_dry 1 --size 8M
+grep -qF 'Backend: zvol (zfs)' "$case_dir/output" || fail "não identificou o backend zvol"
+grep -qF 'Criar e inicializar o zvol rpool/swap' "$case_dir/output" || fail "não mostrou o plano do zvol"
+grep -qF 'pressão de memória' "$case_dir/output" || fail "ocultou o risco de ZFS"
+grep -qF 'exige --allow-zvol-swap' "$case_dir/output" || fail "não bloqueou zvol sem autorização"
+
+setup dry-run-zfs-com-autorizacao
+filesystem=zfs
+run_dry 0 --size 8M --allow-zvol-swap
+grep -qF "  $zvol none swap sw 0 0" "$case_dir/output" || fail "não mostrou a persistência do zvol"
+
+setup dry-run-zfs-confirmacao-pendente
+filesystem=zfs
+fixture_interactive=true
+run_dry 0 --size 8M
+grep -qF 'Confirmação necessária na execução real: Deseja continuar com swap em zvol?' "$case_dir/output" || fail "presumiu autorização para o zvol"
+
+setup dry-run-zfs-migracao-confirmacao-pendente
+set_zvol_and_lv
+fixture_interactive=true
+run_dry 0
+[[ $(grep -Fc 'Confirmação necessária na execução real:' "$case_dir/output") == 1 ]] || fail "não indicou uma confirmação única"
+grep -qF 'A confirmação da migração também inclui a aceitação do risco de usar swap em zvol' "$case_dir/output" || fail "omitiu o risco do zvol na confirmação da migração"
+
+setup dry-run-zfs-migracao-sem-aceitar-risco
+set_zvol_and_lv
+run_dry 1 --replace-existing
+grep -qF 'Plano bloqueado sem --allow-zvol-swap' "$case_dir/output" || fail "tratou --replace-existing como aceitação do risco"
+
+setup dry-run-noauto
+printf '%s none swap sw,noauto 0 0\n' "$SWAP_FILE" >> "$FSTAB"
+run_dry 1 --size 8M
+grep -qF 'inativo e tem noauto' "$case_dir/output" || fail "ignorou a proteção contra noauto"
+
+setup dry-run-espaco-insuficiente
+alloc=0
+run_dry 1 --size 8M
+grep -qF 'Espaço insuficiente' "$case_dir/output" || fail "não verificou o espaço antecipadamente"
+
+setup dry-run-hibernacao
+set_lvs
+printf 'quiet resume=UUID=lv\n' > "$CMDLINE"
+run_dry 1 --replace-existing --size 8M
+grep -qF 'Hibernação configurada no boot' "$case_dir/output" || fail "ignorou a proteção à hibernação"
+
 printf '\nTodos os cenários de regressão passaram.\n'
